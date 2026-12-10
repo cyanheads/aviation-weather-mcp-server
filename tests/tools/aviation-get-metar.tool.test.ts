@@ -1490,18 +1490,24 @@ describe('aviationGetMetar bbox survey', () => {
     });
   });
 
-  it('keeps the station_ids wording on an empty batch', async () => {
+  it.each([
+    [1, undefined, 'past 1 hour'],
+    [6, '2026-12-01T12:00:00Z', '6 hours ending at 2026-12-01T12:00:00Z'],
+    [720, undefined, 'past 720 hours'],
+  ] as const)('explains an empty named %i-hour lookback', async (hours, as_of, window) => {
     mockFetchMetar.mockResolvedValue([]);
-    const ctx = createMockContext({ errors: aviationGetMetar.errors });
-    const input = aviationGetMetar.input.parse({ station_ids: ['KZZZ'] });
-
-    await expect(aviationGetMetar.handler(input, ctx)).rejects.toMatchObject({
-      message: 'No METAR data found for: KZZZ',
-      data: {
-        stationIds: ['KZZZ'],
-        recovery: { hint: expect.stringContaining('aviation_find_stations') },
-      },
+    const result = await runToolContract(aviationGetMetar, { station_ids: ['KZZZ'], hours, as_of });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'no_stations_found', stationIds: ['KZZZ'] } },
     });
+    for (const surface of [result.structuredContent, result.content]) {
+      const text = JSON.stringify(surface);
+      expect(text).toContain(window);
+      expect(text).toContain('KZZZ');
+      expect(text).toContain('aviation_find_stations');
+      expect(text).toContain('no report in the selected window');
+      expect(/raise hours/i.test(text)).toBe(hours < 720);
+    }
   });
 
   // -------------------------------------------------------------------------

@@ -220,7 +220,7 @@ const MAX_HOURS = 720;
  */
 function noDataHint(mode: 'station_ids' | 'bbox', hours: number): string {
   if (mode === 'station_ids') {
-    return 'Verify ICAO IDs with aviation_find_stations. Not all stations transmit METARs. Check that each station ID is a 4-character ICAO identifier (e.g., KSEA not SEA).';
+    return `An unknown ID, a station without METAR service, or no report in the selected window can produce this result. Verify the IDs and available products with aviation_find_stations.${hours < MAX_HOURS ? ' Raise hours to search a longer window.' : ''}`;
   }
   const widen =
     hours < MAX_HOURS ? 'Widen the bounding box or raise hours' : 'Widen the bounding box';
@@ -239,7 +239,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
           .string()
           .regex(
             /^[A-Za-z0-9]{4}$/,
-            'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For an IATA/FAA code, use aviation_find_stations with state or bbox to find the ICAO ID; do not infer a mapping.',
+            'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.',
           )
           .describe(
             'ICAO station ID: 4 ASCII letters or digits, case-insensitive and normalized to uppercase (e.g., KSEA, KJFK, K0S9).',
@@ -645,14 +645,16 @@ export const aviationGetMetar = tool('aviation_get_metar', {
     );
 
     if (drawn.length === 0) {
+      const duration = `${input.hours} hour${input.hours === 1 ? '' : 's'}`;
+      const window = input.as_of ? `${duration} ending at ${input.as_of}` : `past ${duration}`;
       throw ctx.fail(
         'no_stations_found',
-        (stationIds
-          ? `No METAR data found for: ${stationIds.join(', ')}`
-          : input.as_of
-            ? `No station ${state ? `in AWC's ${state} survey` : 'inside the bounding box'} reported a METAR in the ${input.hours} hour(s)`
-            : `No station ${state ? `in AWC's ${state} survey` : 'inside the bounding box'} reported a METAR in the past ${input.hours} hour(s).`) +
-          (input.as_of ? ` for the window ending at ${input.as_of}.` : ''),
+        stationIds
+          ? `No METAR data found for ${stationIds.join(', ')} in the ${window}.`
+          : (input.as_of
+              ? `No station ${state ? `in AWC's ${state} survey` : 'inside the bounding box'} reported a METAR in the ${input.hours} hour(s)`
+              : `No station ${state ? `in AWC's ${state} survey` : 'inside the bounding box'} reported a METAR in the past ${input.hours} hour(s).`) +
+              (input.as_of ? ` for the window ending at ${input.as_of}.` : ''),
         {
           ...(stationIds ? { stationIds } : state ? { state } : { bbox: input.bbox }),
           recovery: {
