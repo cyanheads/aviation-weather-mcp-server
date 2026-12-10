@@ -161,6 +161,41 @@ const sparseTaf: NormalizedTaf = {
   raw_taf: 'KLAX 151200Z 1512/1612 27008KT CAVOK',
 };
 
+it('returns both stations when icing and turbulence intensities are unknown', async () => {
+  const layers: NormalizedTafPeriod['icing_turbulence'] = [
+    { kind: 'ICE', intensity_code: null, min_altitude_ft: null, max_altitude_ft: 6000 },
+    { kind: 'TURB', intensity_code: null, min_altitude_ft: null, max_altitude_ft: null },
+    { kind: 'ICE', intensity_code: 0, min_altitude_ft: 7000, max_altitude_ft: 16000 },
+  ];
+  mockFetchTaf.mockResolvedValue([
+    kseaTaf,
+    { ...sparseTaf, forecast_periods: [{ ...basePeriod, icing_turbulence: layers }] },
+  ]);
+
+  const result = await runToolContract(aviationGetTaf, { station_ids: ['KSEA', 'KLAX'] });
+  expect(result.structuredContent).toMatchObject({
+    forecasts: [
+      { station_id: 'KSEA' },
+      {
+        station_id: 'KLAX',
+        forecast_periods: [
+          {
+            icing_turbulence: [
+              { kind: 'ICE', intensity_code: null, max_altitude_ft: 6000 },
+              { kind: 'TURB', intensity_code: null },
+              { kind: 'ICE', intensity_code: 0, min_altitude_ft: 7000 },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+  expect(text).toContain('ICE code unknown, minimum unknown, maximum 6000 ft');
+  expect(text).toContain('TURB code unknown, minimum unknown, maximum unknown');
+  expect(text).toContain('ICE code 0, minimum 7000 ft, maximum 16000 ft');
+});
+
 /**
  * A TEMPO group that amends only visibility and weather — it carries no wind
  * element at all, so `wdir` and `wspd` both arrive null. 215 of 1617 live CONUS
