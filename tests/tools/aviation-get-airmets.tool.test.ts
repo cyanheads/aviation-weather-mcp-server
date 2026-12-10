@@ -347,9 +347,10 @@ it('distinguishes HTTP 204, an empty FeatureCollection and malformed HTTP 200 []
     message: 'The AWC product could not be read. Retry this product separately.',
   };
   expect(malformed.structuredContent).toMatchObject({ error: { data: { coverage: [failure] } } });
-  for (const [key, value] of Object.entries(failure)) {
-    expect(textOf(malformed)).toContain(`"${key}":${JSON.stringify(value)}`);
-  }
+  expect(textOf(malformed)).toContain(
+    'airmet (failed). Upstream rows unknown, unreadable unknown, unlocated unknown, unknown hazard unknown, upstream capped unknown.',
+  );
+  expect(textOf(malformed)).toContain(failure.message);
 });
 
 it('reports a raw cap independently of paging and an offset beyond the available draw', async () => {

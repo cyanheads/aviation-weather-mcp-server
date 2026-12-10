@@ -145,9 +145,13 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
       ctx,
     );
     if (!coverage.some((source) => source.status === 'ok')) {
+      const details = coverage.map(
+        (row) =>
+          `${row.source} (${row.status}). Upstream rows ${row.upstream_rows ?? 'unknown'}, unreadable ${row.unreadable ?? 'unknown'}, unlocated ${row.unlocated ?? 'unknown'}, unknown hazard ${row.unknown_hazard ?? 'unknown'}, upstream capped ${row.upstream_capped ?? 'unknown'}.${row.message ? ` ${row.message}` : ''}`,
+      );
       throw ctx.fail(
         'airmet_sources_failed',
-        `No applicable AIRMET source established coverage.\n\n${JSON.stringify(coverage)}`,
+        ['No applicable AIRMET source established coverage.', ...details].join('\n'),
         { coverage },
       );
     }
