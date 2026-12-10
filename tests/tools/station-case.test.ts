@@ -64,7 +64,7 @@ describe('station case at the framework boundary', () => {
       expect(JSON.stringify(result.content)).toContain(reason);
     });
 
-    it.each(['SEA', 'kßa', 'ＫSEA', ' KSEA', 'KSEA\n'])(
+    it.each(['SEA', '0S9', 'kßa', 'ＫSEA', ' KSEA', 'KSEA\n'])(
       `${tool.name} gives actionable wire recovery for %j`,
       async (id) => {
         const result = await runToolContract(
@@ -81,7 +81,7 @@ describe('station case at the framework boundary', () => {
           },
         });
         const text = JSON.stringify(result.content);
-        for (const word of ['KSEA', 'K0S9', 'state', 'bbox', 'IATA', 'FAA'])
+        for (const word of ['KSEA', 'K0S9', 'station_ids', 'bbox', 'US IATA/FAA'])
           expect(text).toContain(word);
         expect(fetchWithTimeout).not.toHaveBeenCalled();
       },

@@ -16,10 +16,11 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { type AdvisoryParams, fetchAdvisoryProducts } from './advisory-products.js';
+import { type AirmetParams, airmetNoContent, fetchAirmetProducts } from './airmet-products.js';
 import { isUpstreamCapped } from './awc-limits.js';
 import { historyQuery } from './history-anchor.js';
 import { enrichStationMagneticDeclination } from './station-magnetic-declination.js';
-import { StationSnapshot } from './station-snapshot.js';
+import { STATION_ALIAS_CODE, StationSnapshot } from './station-snapshot.js';
 import { isSupportedState } from './supported-states.js';
 import type {
   MetarCeilingType,
@@ -396,7 +397,7 @@ function normalizeTafPeriod(p: RawTafForecastPeriod): NormalizedTafPeriod {
     altimeter_hpa: p.altim ?? null,
     icing_turbulence: (p.icgTurb ?? []).map((layer) => ({
       kind: layer.impactVar,
-      intensity_code: layer.intensity,
+      intensity_code: layer.intensity ?? null,
       min_altitude_ft: layer.minAlt ?? null,
       max_altitude_ft: layer.maxAlt ?? null,
     })),
@@ -712,7 +713,11 @@ function withAwcErrorText(error: unknown): unknown {
   }
   const text =
     isAwcErrorEnvelope(parsed) && typeof parsed.error === 'string' ? strOrNull(parsed.error) : null;
-  if (status === 400 && text === 'Data is available for up to 30 days for date') {
+  if (
+    status === 400 &&
+    (text === 'Data is available for up to 30 days for date' ||
+      text === 'Archive data is available for up to 30 days for date')
+  ) {
     return new McpError(
       JsonRpcErrorCode.ValidationError,
       'AWC retains up to 30 days of historical weather.',
@@ -772,6 +777,7 @@ export class AviationWeatherService {
     strictBody = false,
     deadlineMs?: number,
     retry = true,
+    noContent?: T,
   ): Promise<T> {
     return withRetry(
       async (attempt) => {
@@ -785,7 +791,7 @@ export class AviationWeatherService {
         }
         // AWC returns HTTP 204 with empty body when no data matches the query.
         // Treat this as an empty result — callers guard with `if (!Array.isArray(raw)) return []`.
-        if (response.status === 204) return [] as T;
+        if (response.status === 204) return noContent ?? ([] as T);
         const text = await response.text();
         attempt.signal.throwIfAborted();
         // Detect HTML error pages from upstream
@@ -796,8 +802,7 @@ export class AviationWeatherService {
         }
         // Empty body on non-204 responses — also treat as empty result
         if (!text.trim()) {
-          if (strictBody)
-            throw serviceUnavailable('AWC advisory response was empty without HTTP 204.');
+          if (strictBody) throw serviceUnavailable('AWC response was empty without HTTP 204.');
           return [] as T;
         }
         let parsed: unknown;
@@ -1086,18 +1091,30 @@ export class AviationWeatherService {
     );
   }
 
+  /** Fetch CONUS forecast snapshots and Alaska AIRMET advisories. */
+  fetchAirmets(params: AirmetParams, ctx: Context) {
+    return fetchAirmetProducts(
+      params,
+      this.baseUrl,
+      (url, context) =>
+        this.fetchJson<unknown>(url, context, true, undefined, true, airmetNoContent),
+      ctx,
+    );
+  }
+
   /**
    * Fetch station info by ICAO IDs, bbox, or US state.
    *
    * State mode selects US registry membership from one complete, validated
-   * snapshot fresh for 24 hours. Bbox/identifier modes retain stationinfo;
-   * identifiers also request supplementary source-published airport variation.
+   * snapshot fresh for 24 hours. Bbox and exact ID lookups use stationinfo.
+   * Unresolved alias-shaped IDs use the US snapshot before airport enrichment.
    */
   async fetchStations(
     params: {
       stationIds?: string[];
       bbox?: { minLat: number; minLon: number; maxLat: number; maxLon: number };
       state?: string;
+      onAliasLookupUnavailable?: (codes: string[]) => void;
       onMagneticDeclinationUnavailable?: () => void;
     },
     ctx: Context,
@@ -1119,8 +1136,7 @@ export class AviationWeatherService {
           state: params.state,
         });
       }
-      const cacheUrl = new URL('/data/cache/stations.cache.json.gz', this.baseUrl).href;
-      const rows = await this.stationSnapshot.get(cacheUrl, this.timeoutMs, ctx);
+      const rows = await this.getStationSnapshot(ctx);
       return rows
         .filter(
           (row) => row.country?.toUpperCase() === 'US' && row.state?.toUpperCase() === stateUpper,
@@ -1135,24 +1151,99 @@ export class AviationWeatherService {
       hasBbox: !!params.bbox,
       state: params.state,
     });
+    const hasAliasCandidate = params.stationIds?.some((id) => STATION_ALIAS_CODE.test(id)) ?? false;
     const raw = await this.fetchJson<RawStationInfo[]>(
       url,
       ctx,
-      false,
+      hasAliasCandidate,
       Math.max(45_000, this.timeoutMs),
     );
-    if (!Array.isArray(raw)) return [];
+    if (!Array.isArray(raw)) {
+      if (hasAliasCandidate)
+        throw serviceUnavailable('AWC stationinfo response did not contain a station list.');
+      return [];
+    }
 
     const stations = raw.map(normalizeStation);
-    return params.stationIds?.length
-      ? enrichStationMagneticDeclination(
-          stations,
-          this.baseUrl,
-          this.timeoutMs,
-          ctx,
-          params.onMagneticDeclinationUnavailable,
-        )
-      : stations;
+    if (!params.stationIds?.length) return stations;
+    const resolved = await this.resolveStationAliases(
+      stations,
+      params.stationIds,
+      ctx,
+      params.onAliasLookupUnavailable,
+    );
+    return enrichStationMagneticDeclination(
+      resolved,
+      this.baseUrl,
+      this.timeoutMs,
+      ctx,
+      params.onMagneticDeclinationUnavailable,
+    );
+  }
+
+  private getStationSnapshot(ctx: Context): Promise<RawStationInfo[]> {
+    const url = new URL('/data/cache/stations.cache.json.gz', this.baseUrl).href;
+    return this.stationSnapshot.get(url, this.timeoutMs, ctx);
+  }
+
+  private async resolveStationAliases(
+    stations: NormalizedStation[],
+    stationIds: string[],
+    ctx: Context,
+    onUnavailable?: (codes: string[]) => void,
+  ): Promise<NormalizedStation[]> {
+    const byId = new Map(stations.map((station) => [station.id.toUpperCase(), station]));
+    const codes = new Map<string, string>();
+    for (const id of stationIds) {
+      const key = id.toUpperCase();
+      if (STATION_ALIAS_CODE.test(id) && !byId.has(key) && !codes.has(key)) codes.set(key, id);
+    }
+    if (!codes.size) return stations;
+
+    // Keep the optional alias wait inside the default 60-second MCP budget
+    // after stationinfo's 45-second default deadline and 3 seconds for airport variation.
+    const budget = AbortSignal.timeout(10_000);
+    const signal = AbortSignal.any([ctx.signal, budget]);
+    let rows: RawStationInfo[];
+    try {
+      rows = await this.getStationSnapshot({ ...ctx, signal });
+      signal.throwIfAborted();
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      const unavailable =
+        (budget.aborted && error === budget.reason) ||
+        (error instanceof McpError &&
+          [
+            JsonRpcErrorCode.ServiceUnavailable,
+            JsonRpcErrorCode.RateLimited,
+            JsonRpcErrorCode.Timeout,
+          ].includes(error.code));
+      if (!unavailable) throw error;
+      if (!onUnavailable) throw error;
+      onUnavailable([...codes.values()]);
+      return stations;
+    }
+
+    for (const row of rows) {
+      const matches = new Map<string, ('iataId' | 'faaId')[]>();
+      for (const field of ['iataId', 'faaId'] as const) {
+        const value = row[field];
+        if (!value || !STATION_ALIAS_CODE.test(value)) continue;
+        const code = codes.get(value.toUpperCase());
+        if (code === undefined) continue;
+        const fields = matches.get(code);
+        if (fields) fields.push(field);
+        else matches.set(code, [field]);
+      }
+      if (!matches.size) continue;
+      const key = row.id.toUpperCase();
+      const station = byId.get(key) ?? { ...normalizeStation(row), aliasOnly: true };
+      byId.set(key, {
+        ...station,
+        alias_matches: Array.from(matches, ([code, fields]) => ({ code, fields })),
+      });
+    }
+    return [...byId.values()];
   }
 }
 

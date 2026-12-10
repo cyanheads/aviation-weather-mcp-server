@@ -15,6 +15,7 @@ import {
 import { getAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
 import { AWC_MAX_ROWS, isUpstreamCapped } from '@/services/aviation-weather/awc-limits.js';
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
+import { STATION_ALIAS_CODE } from '@/services/aviation-weather/station-snapshot.js';
 import { isSupportedState } from '@/services/aviation-weather/supported-states.js';
 import type { NormalizedStation } from '@/services/aviation-weather/types.js';
 
@@ -36,43 +37,19 @@ const BboxSchema = z
   })
   .describe('Geographic bounding box for spatial queries.');
 
-/**
- * An IATA code: exactly three letters. Used only to split the identifiers that
- * resolved to nothing. This is the one shape whose failure has a known cause —
- * a lookup matches the registry's own `id`, so an IATA code never resolves even
- * for a station whose entry lists one — which makes its fix (use the ICAO ID)
- * different from an identifier the registry simply does not carry.
- */
-const IATA_IDENT = /^[A-Za-z]{3}$/;
-
-/**
- * Recovery guidance for the identifiers a lookup did not resolve.
- *
- * The claim is scoped to the registry and stops there. `EGTF` (Fairoaks) and
- * `LFOX` (Étampes) are real ICAO-identified aerodromes that answer HTTP 204
- * from `stationinfo`, so absence from AWC's station list says nothing about
- * whether the airport exists.
- *
- * Only one shape is diagnosable, and it is not the four-character one. A lookup
- * matches the registry's own identifier, which carries whatever shape the site
- * has — `NUET2` and `46114` both resolve — so an unresolved identifier of an
- * unexpected length is simply absent, and telling its caller the format is
- * wrong would send them to fix something that was never the problem. A
- * three-letter IATA code is the exception: it never resolves, even for a
- * station whose entry lists one, so it is worth naming on its own.
- */
+/** An exact-ID miss covers the registry. A completed alias miss covers US entries. */
 function unresolvedStationNotice(missing: string[]): string {
-  const iataShaped = missing.filter((id) => IATA_IDENT.test(id));
-  const notCarried = missing.filter((id) => !IATA_IDENT.test(id));
+  const aliasShaped = missing.filter((id) => STATION_ALIAS_CODE.test(id));
+  const notCarried = missing.filter((id) => !STATION_ALIAS_CODE.test(id));
   const lines: string[] = [];
   if (notCarried.length > 0) {
     lines.push(
       `Not present in the AWC station registry: ${notCarried.join(', ')}. The registry does not list every station, so this says nothing about whether the site exists. Search by bbox or state to find nearby reporting stations.`,
     );
   }
-  if (iataShaped.length > 0) {
+  if (aliasShaped.length > 0) {
     lines.push(
-      `Not present, and shaped like a 3-letter IATA code: ${iataShaped.join(', ')}. A lookup matches the registry's own identifier, so an IATA code never resolves even for a station whose entry carries one. Use the ICAO ID (KSEA, not SEA), or search by bbox or state.`,
+      `No exact registry ID or published US IATA/FAA alias matched: ${aliasShaped.join(', ')}. Use the station's ICAO ID or search by bbox if you know its location outside US alias coverage.`,
     );
   }
   return lines.join(' ');
@@ -157,7 +134,7 @@ function upstreamRejectionHint(mode: 'station_ids' | 'bbox' | 'state'): string {
  */
 function notFoundHint(mode: 'station_ids' | 'bbox' | 'state'): string {
   if (mode === 'station_ids') {
-    return "A lookup matches the registry's own identifier, which for an airport is its 4-character ICAO ID (KSEA, not SEA). Use bbox or state to discover identifiers by location.";
+    return "Check the station's registry ID (for airports, usually its ICAO ID). Three-character IATA/FAA alias lookup covers US stations. Use bbox or state to discover identifiers by location.";
   }
   if (mode === 'bbox') {
     return 'The registry lists no station inside this bounding box. Widen the box, or name the stations directly with station_ids.';
@@ -168,7 +145,7 @@ function notFoundHint(mode: 'station_ids' | 'bbox' | 'state'): string {
 export const aviationFindStations = tool('aviation_find_stations', {
   title: 'Find Aviation Weather Stations',
   description:
-    "Resolve an airport or weather reporting station by its identifier, or discover stations within a bounding box or US state. Returns all identifier variants (ICAO/IATA/FAA), coordinates, elevation, and available data types (METAR, TAF, SYNOP, etc.). A lookup matches the registry's own identifier, which for an airport is its 4-character ICAO ID (e.g., KSEA, KJFK, K0S9); buoys and mesonet sites carry identifiers of other shapes and resolve by those. At least one of station_ids, bbox, or state is required. limit bounds how many stations an area search returns without changing the area searched, and belongs to the bbox and state modes only.",
+    'Resolve airports and weather reporting stations by exact registry ID or published US IATA/FAA alias, or discover stations within a bounding box or US state. Returns identifier variants, coordinates, elevation, and available data types (METAR, TAF, SYNOP, etc.). Exact registry identifiers include ICAO IDs and buoy and mesonet IDs. Alias lookup returns every US station that matches after an exact miss. Provide exactly one of station_ids, bbox, or state. limit caps the response for bbox and state searches without changing the area searched.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     station_ids: z
@@ -186,7 +163,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
       .max(20)
       .optional()
       .describe(
-        "One or more station identifiers (e.g., KSEA, KJFK), with 1–20 identifiers after splitting commas and trimming each token. Empty tokens are rejected. A lookup matches the registry's own identifier: a 4-character ICAO ID for an airport (e.g., KSEA, K0S9), and other shapes for buoys and mesonet sites. A 3-letter IATA code (e.g., SEA) never resolves. Use bbox or state to discover identifiers by location.",
+        '1–20 station identifiers after splitting commas and trimming. Empty tokens are rejected. Exact registry IDs take precedence (e.g., KSEA, K0S9, NUET2). After an exact miss, three ASCII letters or digits (e.g., SEA, 0S9) are checked against published US IATA and FAA aliases. Use bbox to discover stations by location outside US alias coverage.',
       ),
     bbox: BboxSchema.optional(),
     state: z
@@ -221,6 +198,19 @@ export const aviationFindStations = tool('aviation_find_stations', {
               ),
             iata_id: z.string().nullable().describe('IATA 3-letter code, or null if not assigned.'),
             faa_id: z.string().nullable().describe('FAA identifier, or null if not assigned.'),
+            alias_matches: z
+              .array(
+                z
+                  .object({
+                    code: z.string().describe('Requested alias, retaining its first spelling.'),
+                    fields: z
+                      .array(z.enum(['iataId', 'faaId']))
+                      .describe('Published AWC fields that matched.'),
+                  })
+                  .describe('A requested alias and the registry fields that matched it.'),
+              )
+              .optional()
+              .describe('Published US aliases that resolved to this station after an exact miss.'),
             name: z.string().describe('Human-readable site name.'),
             lat: z.number().describe('Latitude in decimal degrees.'),
             lon: z.number().describe('Longitude in decimal degrees.'),
@@ -279,7 +269,14 @@ export const aviationFindStations = tool('aviation_find_stations', {
       // The hint the throw site sends is branched on the search mode — see
       // `notFoundHint`. This entry states the mode-agnostic form.
       recovery:
-        "An identifier lookup matches the registry's own identifier, which for an airport is its 4-character ICAO ID (KSEA, not SEA), and bbox or state discovers identifiers by location; a bbox search wants a wider box, and a state search an explicit bbox.",
+        'Check the registry ID or US alias for named lookups. Widen a bounding box or replace a state search with an explicit bounding box.',
+    },
+    {
+      reason: 'alias_lookup_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The US snapshot could not check eligible aliases and no exact station resolved.',
+      recovery: 'Retry station_ids, use exact registry IDs, or search by bounding box.',
+      retryable: true,
     },
     {
       reason: 'missing_search_criteria',
@@ -293,7 +290,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'More than one of station_ids, bbox, or state was provided.',
       recovery:
-        'Provide exactly one location mode per call: station_ids for direct ICAO lookup, or bbox or state to discover stations by location.',
+        'Provide exactly one location mode per call. Use station_ids for registry IDs or US aliases, or use bbox or state to discover stations by location.',
     },
     {
       reason: 'invalid_bbox',
@@ -391,14 +388,18 @@ export const aviationFindStations = tool('aviation_find_stations', {
       .boolean()
       .optional()
       .describe(
-        'True when a requested identifier resolved to nothing. False affirms every requested identifier resolved, which a count cannot establish — upstream case-folds and deduplicates, so a shorter list is not itself a gap. Present only on a station_ids lookup.',
+        'True when a requested identifier was unresolved or its alias check could not run. False affirms every requested identifier resolved. Use this flag to assess coverage because case variants and duplicate IDs collapse, and one alias can match multiple stations. Present only on a station_ids lookup.',
       ),
     missing: z
       .array(z.string().describe('A requested identifier that resolved to no station.'))
       .optional()
       .describe(
-        'Requested identifiers absent from the result. Deduplicated the way returned is: a repeated or differently-cased identifier appears once, under its first spelling. Absent when none are missing.',
+        'Requested identifiers with no exact match and no matching US alias when eligible. Deduplicated like returned. Absent when none are missing.',
       ),
+    unchecked_aliases: z
+      .array(z.string().describe('A requested alias whose snapshot lookup was unavailable.'))
+      .optional()
+      .describe('Exact misses whose US alias check could not run, deduplicated like returned.'),
     notice: z
       .string()
       .optional()
@@ -418,6 +419,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
     requested: { render: (ids) => `**Requested:** ${ids?.join(', ')}` },
     returned: { render: (ids) => `**Resolved:** ${ids?.join(', ')}` },
     missing: { render: (ids) => `**Resolved to nothing:** ${ids?.join(', ')}` },
+    unchecked_aliases: { render: (ids) => `**US aliases not checked:** ${ids?.join(', ')}` },
     partial: { label: 'Partial result' },
   },
 
@@ -484,6 +486,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
     const mode = stationIds?.length ? 'station_ids' : input.bbox ? 'bbox' : 'state';
     const svc = getAviationWeatherService();
     let magneticDeclinationUnavailable = false;
+    let uncheckedAliases: string[] = [];
     let stations: NormalizedStation[];
     try {
       stations = await svc.fetchStations(
@@ -491,6 +494,9 @@ export const aviationFindStations = tool('aviation_find_stations', {
           ...(stationIds?.length ? { stationIds } : {}),
           ...(input.bbox ? { bbox: input.bbox } : {}),
           ...(input.state ? { state: input.state } : {}),
+          onAliasLookupUnavailable: (codes) => {
+            uncheckedAliases = codes;
+          },
           onMagneticDeclinationUnavailable: () => {
             magneticDeclinationUnavailable = true;
           },
@@ -522,6 +528,13 @@ export const aviationFindStations = tool('aviation_find_stations', {
     }
 
     if (stations.length === 0) {
+      if (uncheckedAliases.length) {
+        throw ctx.fail(
+          'alias_lookup_unavailable',
+          `The US station snapshot was unavailable for alias lookup: ${uncheckedAliases.join(', ')}.`,
+          { unchecked_aliases: uncheckedAliases },
+        );
+      }
       throw ctx.fail('station_not_found', 'No stations found matching the search criteria.', {
         recovery: { hint: notFoundHint(mode) },
       });
@@ -544,15 +557,13 @@ export const aviationFindStations = tool('aviation_find_stations', {
 
     // Complete state snapshots are not subject to stationinfo's row cap.
     const drawnRows = matched;
-    const capped = !input.state && isUpstreamCapped(drawnRows);
+    const capped = mode === 'bbox' && isUpstreamCapped(drawnRows);
     const scope = 'stations inside the box are missing from this result';
 
     // The cap, the limit, and the size lever are separate disclosures sharing
     // one notice, and every notice writer is last-wins — so each states its own
     // case in turn and the notice is written once. None of them fires on a
-    // station_ids lookup, which is what keeps the reconciliation below free to
-    // own its notice: that mode rejects a limit, cannot reach the cap, and is
-    // excluded from the size sentence.
+    // station_ids lookup, so reconciliation can own its notice independently.
     const notice = [
       capped
         ? `AWC served ${drawnRows} rows for this query, its per-request maximum, so ${scope}. Re-run over smaller bbox quadrants and union the results — a smaller box is the only narrowing lever the stationinfo endpoint offers.`
@@ -581,15 +592,13 @@ export const aviationFindStations = tool('aviation_find_stations', {
     if (limited || input.offset !== undefined) ctx.enrich({ matched });
     if (nextOffset !== undefined) ctx.enrich({ nextOffset });
 
-    // Upstream omits an identifier that resolved to nothing with no marker at
-    // all, so a short list read as a full one. Reconcile against the registry
-    // identifiers it did return: matching by array position breaks on the
-    // alphabetical reordering, exact strings break on case folding, counts
-    // break on de-duplication, and `icao_id` breaks on the 23% of entries that
-    // carry no ICAO, IATA, or FAA identifier at all.
-    let stationMissingNotice: string | undefined;
+    const namedNotices: string[] = [];
     if (stationIds?.length) {
-      const resolved = new Set(stations.map((s) => s.id.toUpperCase()));
+      const exactIds = new Set(stations.filter((s) => !s.aliasOnly).map((s) => s.id.toUpperCase()));
+      const resolvedAliases = new Set(
+        stations.flatMap((s) => s.alias_matches?.map(({ code }) => code.toUpperCase()) ?? []),
+      );
+      const unchecked = new Set(uncheckedAliases.map((id) => id.toUpperCase()));
       const returned: string[] = [];
       const missing: string[] = [];
       // Both lists deduplicate on the same key upstream folds on, so a repeat
@@ -598,26 +607,37 @@ export const aviationFindStations = tool('aviation_find_stations', {
       const seen = new Set<string>();
       for (const requestedId of stationIds) {
         const key = requestedId.toUpperCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        (resolved.has(key) ? returned : missing).push(requestedId);
+        const aliasEligible = STATION_ALIAS_CODE.test(requestedId);
+        const exact = exactIds.has(key);
+        // A Unicode token that folds to an ASCII alias must not consume its slot.
+        const dedupeKey = exact || aliasEligible ? key : `:${key}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        if (exact || (aliasEligible && resolvedAliases.has(key))) returned.push(requestedId);
+        else if (!aliasEligible || !unchecked.has(key)) missing.push(requestedId);
       }
       ctx.enrich({
         requested: stationIds,
         returned,
-        partial: missing.length > 0,
+        partial: missing.length > 0 || uncheckedAliases.length > 0,
       });
       if (missing.length > 0) {
         ctx.enrich({ missing });
-        stationMissingNotice = unresolvedStationNotice(missing);
-        ctx.enrich.notice(stationMissingNotice);
+        namedNotices.push(unresolvedStationNotice(missing));
+      }
+      if (uncheckedAliases.length) {
+        ctx.enrich({ unchecked_aliases: uncheckedAliases });
+        namedNotices.push(
+          'The US station snapshot was unavailable for the unchecked aliases. Retry station_ids or provide exact registry IDs.',
+        );
       }
     }
     if (magneticDeclinationUnavailable) {
-      const unavailable =
-        'Airport magnetic variation is unavailable because the supplementary AWC airport lookup failed or timed out. Station results remain valid; retry station_ids to request published variation.';
-      ctx.enrich.notice([stationMissingNotice, unavailable].filter(Boolean).join(' '));
+      namedNotices.push(
+        'Airport magnetic variation is unavailable because the supplementary AWC airport lookup failed or timed out. Station results remain valid; retry station_ids to request published variation.',
+      );
     }
+    if (namedNotices.length) ctx.enrich.notice(namedNotices.join(' '));
 
     ctx.log.info('Stations found', { count: shown, matched, drawnRows });
     return { stations: shownStations };
@@ -628,7 +648,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
     for (const s of result.stations) {
       lines.push(`## ${s.name}`);
       const ids = [
-        s.icao_id ? `ICAO: ${s.icao_id}` : null,
+        s.icao_id || s.alias_matches ? `ICAO: ${s.icao_id ?? 'unknown'}` : null,
         s.iata_id ? `IATA: ${s.iata_id}` : null,
         s.faa_id ? `FAA: ${s.faa_id}` : null,
       ]
@@ -636,6 +656,9 @@ export const aviationFindStations = tool('aviation_find_stations', {
         .join(' | ');
       // Some AWC sites (mesonet stations, DC's WASD2) carry no identifier at all.
       if (ids) lines.push(`**IDs:** ${ids}`);
+      for (const match of s.alias_matches ?? []) {
+        lines.push(`**Matched alias:** ${match.code} (${match.fields.join(', ')})`);
+      }
       lines.push(
         `**Location:** ${formatDegrees(s.lat)}, ${formatDegrees(s.lon)} | **Elevation:** ${s.elevation_ft != null ? `${s.elevation_ft} ft` : 'unknown'}`,
       );

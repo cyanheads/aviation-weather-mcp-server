@@ -100,10 +100,11 @@ const tools = [
   {
     name: 'aviation_get_advisories',
     def: aviationGetAdvisories,
-    keys: ['advisory_type', 'altitude_ft', 'bbox', 'hazard', 'limit', 'offset'],
+    keys: ['advisory_type', 'altitude_ft', 'as_of', 'bbox', 'hazard', 'limit', 'offset'],
     full: {
       advisory_type: 'sigmet',
       altitude_ft: 35000,
+      as_of: '2026-11-10T00:00:00Z',
       hazard: 'ICING',
       bbox,
       limit: 25,
@@ -238,6 +239,7 @@ describe('tool input contract', () => {
         ['a three-character identifier', 'K0S'],
         ['a five-character identifier', 'K0S9X'],
         ['a three-letter IATA code', 'SEA'],
+        ['a digit-bearing FAA code', '0S9'],
         ['an identifier carrying a separator', 'K-S9'],
         ['a padded identifier', 'KSEA '],
         ['an empty identifier', ''],

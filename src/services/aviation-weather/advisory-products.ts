@@ -4,6 +4,8 @@
  */
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { intersectsGeometryEnvelope } from './bbox.js';
+import { historyQuery } from './history-anchor.js';
 import type {
   AdvisoryCoverage,
   AdvisoryPoint,
@@ -203,37 +205,11 @@ function normalize(source: AdvisorySource, raw: Record<string, unknown>): Normal
   };
 }
 
-/** Bounding-envelope intersection; consecutive vertices cross the date line by their shortest arc. */
-function intersects(bbox: NonNullable<AdvisoryParams['bbox']>, points: AdvisoryPoint[]): boolean {
-  let minLat = 90;
-  let maxLat = -90;
-  let minLon = Number.POSITIVE_INFINITY;
-  let maxLon = Number.NEGATIVE_INFINITY;
-  let previousRaw = 0;
-  let unwrapped = 0;
-  let first = true;
-  for (const point of points) {
-    let delta = point.lon - previousRaw;
-    if (delta > 180) delta -= 360;
-    else if (delta < -180) delta += 360;
-    unwrapped = first ? point.lon : unwrapped + delta;
-    first = false;
-    previousRaw = point.lon;
-    minLon = Math.min(minLon, unwrapped);
-    maxLon = Math.max(maxLon, unwrapped);
-    minLat = Math.min(minLat, point.lat);
-    maxLat = Math.max(maxLat, point.lat);
-  }
-  if (maxLat < bbox.minLat || minLat > bbox.maxLat) return false;
-  const firstShift = Math.ceil((minLon - bbox.maxLon) / 360);
-  const lastShift = Math.floor((maxLon - bbox.minLon) / 360);
-  return firstShift <= lastShift;
-}
-
 /** Advisory source selection and callback disclosures before caller-side output limiting. */
 export interface AdvisoryParams {
   advisoryType: AdvisorySource | 'all';
   altitudeFt?: number;
+  asOf?: string;
   bbox?: { minLat: number; minLon: number; maxLat: number; maxLon: number };
   hazard?: AdvisoryHazard;
   onPreFilterRows?: (rows: number) => void;
@@ -247,6 +223,7 @@ export async function fetchAdvisoryProducts(
   fetchJson: (url: string, context: Context) => Promise<unknown>,
   ctx: Context,
 ): Promise<NormalizedAdvisory[]> {
+  const date = historyQuery(params.asOf);
   const level = params.altitudeFt === undefined ? undefined : Math.round(params.altitudeFt / 100);
   const altitudeSelection =
     level === undefined || params.altitudeFt === undefined
@@ -278,7 +255,7 @@ export async function fetchAdvisoryProducts(
         ? (product.hazards as Partial<Record<AdvisoryHazard, string>>)[params.hazard]
         : undefined;
       const raw = await fetchJson(
-        `${baseUrl}/${product.endpoint}?format=json${token ? `&hazard=${token}` : ''}${level !== undefined && source !== 'cwa' ? `&level=${level}` : ''}`,
+        `${baseUrl}/${product.endpoint}?format=json${token ? `&hazard=${token}` : ''}${level !== undefined && source !== 'cwa' ? `&level=${level}` : ''}${date}`,
         context,
       );
       if (!Array.isArray(raw)) throw new Error('unreadable advisory array');
@@ -313,6 +290,7 @@ export async function fetchAdvisoryProducts(
   ctx.signal.throwIfAborted();
   const coverage: AdvisoryCoverage[] = [];
   const drawn: NormalizedAdvisory[] = [];
+  let retentionError: McpError | undefined;
   let partial = false;
   const outcomes = new Map(applicable.map((source, index) => [source, settled[index]]));
   for (const source of sources) {
@@ -331,6 +309,12 @@ export async function fetchAdvisoryProducts(
     }
     if (result.status === 'rejected') {
       partial = true;
+      const error: unknown = result.reason;
+      const rejectedByRetention =
+        params.asOf !== undefined &&
+        error instanceof McpError &&
+        error.data?.reason === 'outside_retention';
+      if (rejectedByRetention) retentionError ??= error;
       coverage.push({
         source,
         status: 'failed',
@@ -338,7 +322,11 @@ export async function fetchAdvisoryProducts(
         altitude_unknown: null,
         drawn: null,
         cancelled: null,
-        message: `${source} could not be read; coverage is unavailable. Retry this product separately.`,
+        message: rejectedByRetention
+          ? `${source} rejected the anchor under its archive retention limit; choose a more recent as_of.`
+          : params.asOf !== undefined
+            ? `${source} archive could not be read at ${params.asOf}; coverage is unavailable. Retry this product separately.`
+            : `${source} could not be read; coverage is unavailable. Retry this product separately.`,
       });
     } else {
       const { advisories, skipped, cancelled } = result.value;
@@ -364,15 +352,22 @@ export async function fetchAdvisoryProducts(
     }
   }
   if (!coverage.some((row) => row.status === 'ok'))
-    throw new McpError(
-      JsonRpcErrorCode.ServiceUnavailable,
-      'All applicable advisory sources failed; no advisory coverage was established.',
-      { reason: 'advisory_sources_failed' },
+    throw (
+      retentionError ??
+      new McpError(
+        JsonRpcErrorCode.ServiceUnavailable,
+        params.asOf === undefined
+          ? 'All applicable advisory sources failed; no advisory coverage was established.'
+          : `All applicable advisory archives failed at ${params.asOf}; no advisory coverage was established.`,
+        { reason: 'advisory_sources_failed' },
+      )
     );
   const unlocated = drawn.filter((row) => !row.geometry).length;
   const { bbox } = params;
   const matches = bbox
-    ? drawn.filter((row) => row.geometry?.parts.some((points) => intersects(bbox, points)))
+    ? drawn.filter((row) =>
+        row.geometry?.parts.some((points) => intersectsGeometryEnvelope(bbox, points)),
+      )
     : drawn;
   params.onPreFilterRows?.(drawn.length);
   params.onSummary?.({

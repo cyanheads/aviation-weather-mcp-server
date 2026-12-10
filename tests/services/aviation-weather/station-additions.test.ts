@@ -38,6 +38,273 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
+it('resolves a three-character exact registry ID before considering aliases', async () => {
+  vi.mocked(fetchWithTimeout).mockResolvedValue(
+    new Response(JSON.stringify([{ ...raw, id: 'SEA', icaoId: null }])),
+  );
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  const result = await runToolContract(aviationFindStations, { station_ids: ['sea', 'SEA'] });
+  expect(result.structuredContent).toMatchObject({
+    stations: [{ icao_id: null }],
+    requested: ['sea', 'SEA'],
+    returned: ['sea'],
+    partial: false,
+  });
+  expect(fetchWithTimeout).toHaveBeenCalledOnce();
+  expect(String(vi.mocked(fetchWithTimeout).mock.calls[0]?.[0])).toContain('/stationinfo?');
+});
+
+it('resolves aliases after stationinfo returns 204 and discloses the matching fields', async () => {
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+    if (String(url).includes('/stationinfo?')) return new Response(null, { status: 204 });
+    if (String(url).includes('/data/cache/')) return new Response(gzipSync(JSON.stringify([raw])));
+    return new Response(JSON.stringify([{ icaoId: 'KSEA', magdec: '16E' }]));
+  });
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  const result = await runToolContract(aviationFindStations, { station_ids: ['sea', 'SEA'] });
+  expect(result.isError).not.toBe(true);
+  expect(result.structuredContent).toMatchObject({
+    stations: [
+      {
+        icao_id: 'KSEA',
+        alias_matches: [{ code: 'sea', fields: ['iataId', 'faaId'] }],
+        magnetic_declination: { source: '16E', degrees: 16 },
+      },
+    ],
+    requested: ['sea', 'SEA'],
+    returned: ['sea'],
+    partial: false,
+  });
+  expect(result.content[0]).toMatchObject({ text: expect.stringContaining('sea (iataId, faaId)') });
+  expect(result.content[1]).toMatchObject({ text: expect.stringContaining('**Resolved:** sea') });
+  expect(fetchWithTimeout).toHaveBeenCalledTimes(3);
+});
+
+it('joins exact rows and every US alias match, including rows without an ICAO ID', async () => {
+  const rows = [
+    { ...raw, id: 'KADH', icaoId: 'KADH', iataId: 'ADT', faaId: 'ADH', lat: 0 },
+    { ...raw, id: 'KADT', icaoId: 'KADT', iataId: null, faaId: 'ADT' },
+    { ...raw, id: 'K0S9', icaoId: 'K0S9', iataId: null, faaId: '0S9' },
+    { ...raw, id: 'KK51', icaoId: null, iataId: null, faaId: 'K51', site: 'Medicine Lodge' },
+    { ...raw, id: 'KP28', icaoId: 'KP28', iataId: null, faaId: 'K51' },
+    { ...raw, id: 'EGLL', icaoId: 'EGLL', iataId: 'LHR', faaId: null, country: 'GB' },
+  ];
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+    const endpoint = String(url);
+    if (endpoint.includes('/data/cache/')) return new Response(gzipSync(JSON.stringify(rows)));
+    if (endpoint.includes('/stationinfo?')) return Response.json([{ ...rows[0], lat: 34 }]);
+    return Response.json([{ icaoId: 'KADH', magdec: '1W' }]);
+  });
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  const result = await runToolContract(aviationFindStations, {
+    station_ids: ['KADH', 'adt', 'ADT', 'ADH', '0S9', 'K51', 'LHR', 'ZZ', 'ZZZZZ'],
+  });
+  expect(result.structuredContent).toMatchObject({
+    stations: [
+      {
+        icao_id: 'KADH',
+        lat: 34,
+        alias_matches: [
+          { code: 'adt', fields: ['iataId'] },
+          { code: 'ADH', fields: ['faaId'] },
+        ],
+        magnetic_declination: { source: '1W', degrees: -1 },
+      },
+      { icao_id: 'KADT', alias_matches: [{ code: 'adt', fields: ['faaId'] }] },
+      { icao_id: 'K0S9', alias_matches: [{ code: '0S9', fields: ['faaId'] }] },
+      {
+        icao_id: null,
+        name: 'Medicine Lodge',
+        magnetic_declination: null,
+        alias_matches: [{ code: 'K51', fields: ['faaId'] }],
+      },
+      { icao_id: 'KP28', alias_matches: [{ code: 'K51', fields: ['faaId'] }] },
+    ],
+    returned: ['KADH', 'adt', 'ADH', '0S9', 'K51'],
+    missing: ['LHR', 'ZZ', 'ZZZZZ'],
+    partial: true,
+  });
+  const content = JSON.stringify(result.content);
+  expect(content).toContain('adt (iataId)');
+  expect(content).toContain('ADH (faaId)');
+  expect(content).toContain('adt (faaId)');
+  expect(content).toContain('0S9 (faaId)');
+  expect(content).toContain('Medicine Lodge');
+  expect(content).toContain('K51 (faaId)');
+  expect(content).toContain('ICAO: unknown | FAA: K51');
+  expect(content).toContain('published US IATA/FAA alias matched: LHR');
+  const requests = vi.mocked(fetchWithTimeout).mock.calls.map(([url]) => new URL(String(url)));
+  expect(requests.map((url) => url.pathname)).toEqual([
+    '/api/data/stationinfo',
+    '/data/cache/stations.cache.json.gz',
+    '/api/data/airport',
+  ]);
+  expect(requests[2]?.searchParams.get('ids')).toBe('KADH,KADT,K0S9,KP28');
+});
+
+it('uses the same snapshot for state and alias search and omits aliases outside the exact ASCII shape', async () => {
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url) =>
+    String(url).includes('/data/cache/')
+      ? new Response(gzipSync(JSON.stringify([raw])))
+      : new Response(null, { status: 204 }),
+  );
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  await runToolContract(aviationFindStations, { state: 'WA' });
+  const result = await runToolContract(aviationFindStations, {
+    station_ids: ['ſEA', 'SEA', 'SE', 'SEAAA', 'ZZZ'],
+  });
+  expect(result.structuredContent).toMatchObject({
+    returned: ['SEA'],
+    missing: ['ſEA', 'SE', 'SEAAA', 'ZZZ'],
+    partial: true,
+  });
+  expect(
+    vi.mocked(fetchWithTimeout).mock.calls.filter(([url]) => String(url).includes('/data/cache/')),
+  ).toHaveLength(1);
+});
+
+it('distinguishes unchecked aliases from completed misses and preserves exact data', async () => {
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+    const endpoint = String(url);
+    if (endpoint.includes('/data/cache/')) return new Response('invalid gzip');
+    if (endpoint.includes('/stationinfo?') && endpoint.includes('KSEA'))
+      return Response.json([raw]);
+    return new Response(null, { status: 204 });
+  });
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  const mixed = await runToolContract(aviationFindStations, {
+    station_ids: ['KSEA', 'sea', 'SEA', 'ZZZZ'],
+  });
+  expect(mixed.structuredContent).toMatchObject({
+    stations: [{ icao_id: 'KSEA' }],
+    returned: ['KSEA'],
+    missing: ['ZZZZ'],
+    unchecked_aliases: ['sea'],
+    partial: true,
+  });
+  expect(JSON.stringify(mixed.content)).toContain('US aliases not checked:** sea');
+  expect(JSON.stringify(mixed.content)).toContain('Resolved to nothing:** ZZZZ');
+
+  const failed = await runToolContract(aviationFindStations, { station_ids: ['SEA', '0S9'] });
+  expect(failed.structuredContent).toMatchObject({
+    error: {
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'alias_lookup_unavailable',
+        recovery: { hint: expect.stringContaining('Retry station_ids') },
+        retryable: true,
+        unchecked_aliases: ['SEA', '0S9'],
+      },
+    },
+  });
+  expect(JSON.stringify(failed.content)).toContain('unavailable for alias lookup: SEA, 0S9');
+  expect(JSON.stringify(failed.content)).toContain('Retry station_ids');
+});
+
+it('delivers station_not_found for completed alias misses and exact-only misses', async () => {
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url) =>
+    String(url).includes('/data/cache/')
+      ? new Response(gzipSync(JSON.stringify([raw])))
+      : new Response(null, { status: 204 }),
+  );
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  for (const station_ids of [
+    ['ZZ', 'ZZZZZ'],
+    ['LHR', 'ZZZ'],
+  ]) {
+    const result = await runToolContract(aviationFindStations, { station_ids });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'station_not_found' } },
+    });
+    expect(JSON.stringify(result.content)).toContain('alias lookup covers US stations');
+  }
+  expect(
+    vi.mocked(fetchWithTimeout).mock.calls.map(([url]) => new URL(String(url)).pathname),
+  ).toEqual([
+    '/api/data/stationinfo',
+    '/api/data/stationinfo',
+    '/data/cache/stations.cache.json.gz',
+  ]);
+});
+
+it.each(['', '{}'])(
+  'requires a completed exact draw before attempting alias lookup for %j',
+  async (body) => {
+    vi.useFakeTimers();
+    vi.mocked(fetchWithTimeout).mockImplementation(async () => new Response(body));
+    initAviationWeatherService({} as AppConfig, {} as StorageService);
+    const pending = runToolContract(aviationFindStations, { station_ids: ['SEA'] });
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ServiceUnavailable },
+    });
+    expect(JSON.stringify(result.content)).toMatch(/AWC .*response/);
+    expect(
+      vi
+        .mocked(fetchWithTimeout)
+        .mock.calls.every(([url]) => String(url).includes('/stationinfo?')),
+    ).toBe(true);
+  },
+);
+
+it('propagates caller cancellation during an alias snapshot read', async () => {
+  const started = Promise.withResolvers<void>();
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url, _ms, _ctx, options) => {
+    if (String(url).includes('/stationinfo?')) return new Response(null, { status: 204 });
+    started.resolve();
+    return new Promise((_resolve, reject) =>
+      options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), {
+        once: true,
+      }),
+    );
+  });
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  const controller = new AbortController();
+  const pending = runToolContract(
+    aviationFindStations,
+    { station_ids: ['SEA'] },
+    { context: { signal: controller.signal } },
+  );
+  await started.promise;
+  controller.abort();
+  const result = await pending;
+  expect(result.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+  expect(JSON.stringify(result.content)).toMatch(/cancel|abort/i);
+});
+
+it('bounds the alias wait independently of the shared snapshot refresh', async () => {
+  const budget = new AbortController();
+  const refresh = new AbortController();
+  const actualTimeout = AbortSignal.timeout.bind(AbortSignal);
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+    ms === 10_000 ? budget.signal : ms === 15_000 ? refresh.signal : actualTimeout(ms),
+  );
+  const snapshot = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<void>();
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
+    if (String(url).includes('/stationinfo?')) return new Response(null, { status: 204 });
+    started.resolve();
+    return snapshot.promise;
+  });
+  const svc = service();
+  const unchecked = vi.fn();
+  const named = svc.fetchStations(
+    { stationIds: ['SEA'], onAliasLookupUnavailable: unchecked },
+    createMockContext(),
+  );
+  await started.promise;
+  const state = svc.fetchStations({ state: 'WA' }, createMockContext());
+  budget.abort(new DOMException('alias wait expired', 'TimeoutError'));
+  expect(await named).toEqual([]);
+  expect(unchecked).toHaveBeenCalledExactlyOnceWith(['SEA']);
+  snapshot.resolve(new Response(gzipSync(JSON.stringify([raw]))));
+  expect(await state).toMatchObject([{ id: 'KSEA' }]);
+  expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+});
+
 it('characterizes base station coordinates and elevation independently of airport records', async () => {
   vi.mocked(fetchWithTimeout).mockImplementation(
     async (url) => new Response(JSON.stringify(String(url).includes('/airport?') ? [] : [raw])),

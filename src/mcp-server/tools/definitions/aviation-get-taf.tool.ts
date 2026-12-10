@@ -88,7 +88,11 @@ const ForecastPeriodSchema = z
         z
           .object({
             kind: z.string().describe('AWC layer code, typically ICE or TURB.'),
-            intensity_code: z.number().int().describe('Intensity code as decoded by AWC.'),
+            intensity_code: z
+              .number()
+              .int()
+              .nullable()
+              .describe('AWC intensity code, or null when unreported.'),
             min_altitude_ft: z
               .number()
               .nullable()
@@ -209,7 +213,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
           .string()
           .regex(
             /^[A-Za-z0-9]{4}$/,
-            'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For an IATA/FAA code, use aviation_find_stations with state or bbox to find the ICAO ID; do not infer a mapping.',
+            'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.',
           )
           .describe(
             'ICAO station ID: 4 ASCII letters or digits, case-insensitive and normalized to uppercase (e.g., KSEA, KJFK, K36U).',
@@ -573,7 +577,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
         }
         for (const layer of period.icing_turbulence) {
           lines.push(
-            `**Icing or turbulence:** ${layer.kind} code ${layer.intensity_code}, minimum ${layer.min_altitude_ft === null ? 'unknown' : `${layer.min_altitude_ft} ft`}, maximum ${layer.max_altitude_ft === null ? 'unknown' : `${layer.max_altitude_ft} ft`}`,
+            `**Icing or turbulence:** ${layer.kind} code ${layer.intensity_code ?? 'unknown'}, minimum ${layer.min_altitude_ft === null ? 'unknown' : `${layer.min_altitude_ft} ft`}, maximum ${layer.max_altitude_ft === null ? 'unknown' : `${layer.max_altitude_ft} ft`}`,
           );
         }
 

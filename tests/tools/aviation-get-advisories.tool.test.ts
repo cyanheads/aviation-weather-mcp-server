@@ -101,6 +101,53 @@ const sparseSigmet: NormalizedAdvisory = {
 // ---------------------------------------------------------------------------
 
 describe('aviationGetAdvisories', () => {
+  it.each(['2026-02-30T12:00:00Z', '2026-12-04T10:00:00+00:00', '2026-12-04'])(
+    'rejects invalid UTC anchor %s before fetching',
+    async (as_of) => {
+      expect(aviationGetAdvisories.input.safeParse({ as_of }).success).toBe(false);
+      const result = await runToolContract(aviationGetAdvisories, { as_of });
+      expect(result.isError).toBe(true);
+      expect(mockFetchAdvisories).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retains the archive anchor through ordered paging and offsets past the last result', async () => {
+    const as_of = '2026-12-04T10:00:00Z';
+    mockFetchAdvisories.mockImplementation(async (params) => {
+      params.onSummary?.({ coverage: [], partial: false, drawn: 3, matched: 3, unlocated: 0 });
+      return [
+        { ...sigmet, series_id: 'Z' },
+        { ...sigmet, series_id: 'A' },
+        { ...sigmet, series_id: 'M' },
+      ];
+    });
+    for (const [offset, ids, nextOffset] of [
+      [0, ['A'], 1],
+      [1, ['M'], 2],
+      [2, ['Z'], undefined],
+      [4, [], undefined],
+    ] as const) {
+      const result = await runToolContract(aviationGetAdvisories, { as_of, limit: 1, offset });
+      expect(result.structuredContent).toMatchObject({
+        as_of,
+        total: 3,
+        returned: ids.length,
+        advisories: ids.map((series_id) => ({ series_id })),
+      });
+      if (nextOffset === undefined)
+        expect(result.structuredContent).not.toHaveProperty('nextOffset');
+      else expect(result.structuredContent).toHaveProperty('nextOffset', nextOffset);
+      const rendered = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      expect(rendered).toContain(as_of);
+      expect(rendered).not.toContain('currently available draw');
+      for (const id of ids) expect(rendered).toContain(`## SIGMET: ${id}`);
+    }
+    expect(mockFetchAdvisories.mock.calls.map(([params]) => params)).toEqual(
+      Array.from({ length: 4 }, () => expect.objectContaining({ asOf: as_of })),
+    );
+  });
   it('returns advisories for default "all" type', async () => {
     mockFetchAdvisories.mockResolvedValue([sigmet, sparseSigmet]);
     const ctx = createMockContext({ errors: aviationGetAdvisories.errors });

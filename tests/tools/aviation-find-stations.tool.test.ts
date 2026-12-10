@@ -233,7 +233,7 @@ describe('aviationFindStations', () => {
     });
   });
 
-  it('station_not_found recovery hint does not mention IATA support', async () => {
+  it('scopes an empty alias lookup to US coverage in the recovery hint', async () => {
     mockFetchStations.mockResolvedValue([]);
     const ctx = createMockContext({ errors: aviationFindStations.errors });
     const input = aviationFindStations.input.parse({ station_ids: ['SEA'] });
@@ -245,9 +245,8 @@ describe('aviationFindStations', () => {
       thrown = e;
     }
     const err = thrown as { data?: { recovery?: { hint?: string } } };
-    // Recovery should say ICAO format, not mislead about IATA support
     expect(err.data?.recovery?.hint).toContain('ICAO');
-    expect(err.data?.recovery?.hint).not.toMatch(/IATA IDs.*may not map/);
+    expect(err.data?.recovery?.hint).toContain('alias lookup covers US stations');
   });
 
   it('handles station with null IATA and FAA IDs (sparse)', async () => {
@@ -738,15 +737,12 @@ describe('aviationFindStations partial-batch disclosure', () => {
     expect(notice).not.toMatch(/no such airport|does not exist|is not an airport/i);
   });
 
-  it('separates an identifier shaped like an IATA code', async () => {
-    // `SEA` is Seattle-Tacoma's IATA code. It never resolves, even though the
-    // station's own entry carries it, so the fix is a different one from an
-    // identifier the registry simply does not list.
-    const enrichment = await enrichmentFor(['KSEA', 'SEA', 'KZZZ'], [ksea]);
+  it('scopes completed alias misses separately from other registry-ID misses', async () => {
+    const enrichment = await enrichmentFor(['KSEA', 'LHR', 'KZZZ'], [ksea]);
     const notice = String(enrichment.notice);
 
-    expect(enrichment).toMatchObject({ missing: ['SEA', 'KZZZ'] });
-    expect(notice).toMatch(/3-letter IATA code: SEA/);
+    expect(enrichment).toMatchObject({ missing: ['LHR', 'KZZZ'] });
+    expect(notice).toMatch(/published US IATA\/FAA alias matched: LHR/);
     expect(notice).toMatch(/Not present in the AWC station registry: KZZZ/);
   });
 
@@ -1752,7 +1748,7 @@ describe('aviationFindStations size notice', () => {
 
 describe('aviationFindStations empty-result levers', () => {
   const IDS_HINT =
-    "A lookup matches the registry's own identifier, which for an airport is its 4-character ICAO ID (KSEA, not SEA). Use bbox or state to discover identifiers by location.";
+    "Check the station's registry ID (for airports, usually its ICAO ID). Three-character IATA/FAA alias lookup covers US stations. Use bbox or state to discover identifiers by location.";
 
   async function hintFor(input: Record<string, unknown>) {
     mockFetchStations.mockResolvedValue([]);
@@ -1765,7 +1761,7 @@ describe('aviationFindStations empty-result levers', () => {
     throw new Error('handler resolved where it was expected to throw');
   }
 
-  it('keeps the identifier-lookup hint byte-identical', async () => {
+  it('explains alias coverage and geographic fallback in the identifier-lookup hint', async () => {
     expect(await hintFor({ station_ids: ['ZZZZ'] })).toBe(IDS_HINT);
   });
 
@@ -1785,12 +1781,9 @@ describe('aviationFindStations empty-result levers', () => {
     const recovery =
       aviationFindStations.errors?.find((e) => e.reason === 'station_not_found')?.recovery ?? '';
 
-    expect(recovery).toContain('ICAO');
-    // A state search has no box to widen, so the contract scopes each fix.
-    expect(recovery).toMatch(
-      /a bbox search wants a wider box, and a state search an explicit bbox/,
-    );
-    expect(recovery).not.toMatch(/an area search that found nothing wants a wider bbox/);
+    expect(recovery).toContain('registry ID or US alias');
+    expect(recovery).toContain('Widen a bounding box');
+    expect(recovery).toContain('replace a state search with an explicit bounding box');
   });
 
   it('carries the branched hint on both surfaces', async () => {

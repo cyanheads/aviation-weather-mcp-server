@@ -114,7 +114,7 @@ function bandPhrase(band: { centreFt: number; suppliedFt: number; min: number; m
 const ICAO = '[A-Za-z0-9]{4}';
 const ICAO_PATTERN = new RegExp(`^${ICAO}$`);
 const ICAO_GUIDANCE =
-  'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For an IATA/FAA code, use aviation_find_stations with state or bbox to find the ICAO ID; do not infer a mapping.';
+  'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.';
 const DECIMAL_DEGREES = String.raw`-?\d{1,3}(?:\.\d+)?`;
 const WAYPOINT = String.raw`\s*${DECIMAL_DEGREES}\s*,\s*${DECIMAL_DEGREES}\s*`;
 
@@ -387,7 +387,7 @@ Follow this sequence:
    - Read coverage and partial before interpreting any empty result. Failed sources, unreadable rows and unlocated geometry are assessment gaps; bbox counts apply after cancellation removal and product/hazard/altitude selection. If limit withheld matches, omit or raise it before completing the assessment
    - Deduplicate identical advisories across boxes; a shared series ID alone does not make two advisories identical. Do not add overlapping coverage counts. Inspect altitude_selection and per-source altitude_unknown; retained unknown bounds do not prove an altitude match
    - Include valid times and affected altitudes
-   - AIRMETs are not available from this server; do not request one. Say so plainly rather than implying the route was cleared of AIRMET-class hazards
+   - For each established route box, call aviation_get_airmets with that bbox. If no box could be established, report the AIRMET area-assessment gap. Read CONUS G-AIRMETs at the forecast slice relevant to the flight, checking valid time; the default is hour 0. Alaska AIRMETs carry validity intervals. Report unassessed times, areas outside CONUS/Alaska coverage, and unavailable products.
 
 5. **Weather-risk summary** — Synthesize the above into:
    - **Weather risk** across the route, stated as risk rather than as a Go/No-Go recommendation — this briefing carries no pilot, aircraft, or operational-minima context, and that decision needs all three

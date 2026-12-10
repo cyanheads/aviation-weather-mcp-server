@@ -1,5 +1,5 @@
 /**
- * @fileoverview Active domestic/international SIGMETs and Center Weather Advisories.
+ * @fileoverview Current and historical SIGMETs and Center Weather Advisories.
  * @module mcp-server/tools/definitions/aviation-get-advisories
  */
 
@@ -13,6 +13,7 @@ import {
 } from '@/services/aviation-weather/advisory-products.js';
 import { getAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
+import { HistoryAnchorSchema } from '@/services/aviation-weather/history-anchor.js';
 import type { AdvisorySummary, NormalizedAdvisory } from '@/services/aviation-weather/types.js';
 
 const BboxSchema = z
@@ -73,9 +74,9 @@ function byAdvisory(a: NormalizedAdvisory, b: NormalizedAdvisory): number {
 }
 
 export const aviationGetAdvisories = tool('aviation_get_advisories', {
-  title: 'Get Active Aviation Advisories',
+  title: 'Get Aviation Advisories',
   description:
-    'Get active domestic SIGMETs, international SIGMETs (including oceanic products), and Center Weather Advisories from the NWS Aviation Weather Center. Filter by advisory_type, hazard, optional altitude_ft, or ordered bbox. Returns source coverage, decoded hazards/altitudes/movement, multipart geometry, and original bulletins; missing facts stay null. CWA cancellations are excluded and counted. Independent source failures retain healthy results with partial coverage. AIRMET requests are rejected; this tool does not retrieve AIRMETs. Use offset and limit to page through the available matches. Omit limit to return all remaining matches.',
+    'Get domestic SIGMETs, international SIGMETs (including oceanic products), and Center Weather Advisories from the NWS Aviation Weather Center. Omit as_of for current advisories or supply a UTC anchor for AWC’s point-in-time selection within 30 days. The decoded validity bounds can differ from the printed bulletin when a later issuance supersedes it. Filter by advisory_type, hazard, optional altitude_ft, or ordered bbox. Returns source coverage, decoded hazards/altitudes/movement, multipart geometry, and original bulletins; missing facts stay null. CWA cancellations are excluded and counted. Independent source failures retain healthy results with partial coverage. AIRMET requests are rejected; this tool does not retrieve AIRMETs. Use offset and limit to page through the available matches. Omit limit to return all remaining matches.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     advisory_type: z
@@ -106,6 +107,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       .describe(
         'Upstream hazard filter. TS and CONVECTIVE are thunderstorm aliases across every product, retaining source-native output hazards. Domestic also supports TURBULENCE, ICING, IFR. International also supports TURBULENCE, ICING, MTW (mountain wave), DS (duststorm), SS (sandstorm), TC (tropical cyclone), VA (volcanic ash). CWA also supports TURBULENCE, ICING, IFR, PCPN (precipitation), UNK (unknown). Incompatible sources are not_applicable; wholly incompatible selections are rejected. MTN OBSCN, SURFACE WIND and LLWS are not served and are rejected. A hazard-scoped zero says nothing about other hazards.',
       ),
+    as_of: HistoryAnchorSchema.optional(),
     bbox: BboxSchema.optional(),
     altitude_ft: z
       .number()
@@ -132,6 +134,10 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       ),
   }),
   output: z.object({
+    as_of: z
+      .string()
+      .optional()
+      .describe('UTC reference time for the AWC archive selection. Absent for current results.'),
     advisories: z
       .array(
         z
@@ -181,14 +187,12 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
             valid_from: z
               .string()
               .nullable()
-              .describe(
-                'Advisory validity start time in ISO 8601 format (UTC), or null when omitted.',
-              ),
+              .describe('AWC-decoded validity start in ISO 8601 (UTC), or null when omitted.'),
             valid_to: z
               .string()
               .nullable()
               .describe(
-                'Advisory validity end time in ISO 8601 format (UTC), or null when omitted.',
+                'AWC-decoded validity end in ISO 8601 (UTC), or null when omitted. It can differ from the printed bulletin when a later issuance supersedes it.',
               ),
             altitude_low_ft: z
               .number()
@@ -256,11 +260,9 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
                 'Original bulletin text, preserving line breaks and blank lines; null when omitted.',
               ),
           })
-          .describe('An active advisory, with source omissions preserved as null.'),
+          .describe('An advisory selected by AWC, with source omissions preserved as null.'),
       )
-      .describe(
-        'Active advisories matching the filter criteria. May be empty during fair weather periods.',
-      ),
+      .describe('Advisories in the selected current or historical draw matching the filters.'),
   }),
   enrichment: {
     altitude_selection: z
@@ -383,6 +385,21 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
 
   errors: [
     {
+      reason: 'future_as_of',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The historical reference time is in the future.',
+      recovery: 'Use a UTC timestamp at or before the current time.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'outside_retention',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The anchor is outside local retention or AWC rejected it under archive retention and no applicable source was readable.',
+      recovery:
+        'Use a UTC timestamp within the past 30 days and choose a more recent time if AWC rejects the anchor.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'invalid_bbox',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The bounding box is inverted — minLat > maxLat or minLon > maxLon.',
@@ -394,7 +411,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'advisory_type "airmet" was requested, or an unsupported AIRMET-family hazard (MTN OBSCN, SURFACE WIND, LLWS).',
       recovery:
-        'Use advisory_type "sigmet", "isigmet", "cwa" or "all" for SIGMET/CWA coverage. AIRMET information lives on separate products this tool does not read: the Graphical AIRMET (G-AIRMET), which replaced the textual AIRMET over the CONUS in January 2025, and the textual AIRMET feed outside it.',
+        'Use advisory_type "sigmet", "isigmet", "cwa" or "all" for SIGMET/CWA coverage. AIRMET information lives on separate products this tool does not read: the Graphical AIRMET (G-AIRMET), which replaced the textual AIRMET over the CONUS in January 2025, and Alaska textual AIRMETs. Call aviation_get_airmets for those two products.',
     },
     {
       reason: 'hazard_not_supported',
@@ -449,6 +466,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       );
     }
 
+    const asOf = input.as_of;
     ctx.log.info('Fetching advisories', {
       advisoryType: input.advisory_type,
       hazard: input.hazard,
@@ -460,6 +478,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
     const selected = await svc.fetchAdvisories(
       {
         advisoryType: input.advisory_type,
+        ...(asOf !== undefined ? { asOf } : {}),
         ...(input.hazard ? { hazard: input.hazard } : {}),
         ...(input.bbox ? { bbox: input.bbox } : {}),
         ...(input.altitude_ft !== undefined ? { altitudeFt: input.altitude_ft } : {}),
@@ -483,7 +502,12 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
     if (summary) {
       ctx.enrich({ coverage: summary.coverage, partial: summary.partial });
       if (summary.altitudeSelection) ctx.enrich({ altitude_selection: summary.altitudeSelection });
-      const notices: string[] = [];
+      const notices =
+        asOf === undefined
+          ? []
+          : [
+              'Validity bounds are decoded by AWC and can differ from the original bulletin when a later issuance supersedes it.',
+            ];
       const scope = summary.coverage
         .filter((row) => row.status === 'ok')
         .map((row) => row.source)
@@ -493,12 +517,13 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
           'Coverage is partial; counts describe readable sources only. See coverage for unavailable products or skipped rows.',
         );
       if (!summary.drawn) {
+        const decoded = asOf === undefined ? 'active advisories' : 'advisories';
         if (summary.altitudeSelection)
           notices.push(
-            'No decoded active advisories after altitude selection; omit altitude_ft to broaden the draw. Unknown CWA bounds were retained; upstream-filtered counts describe only returned data.',
+            `No decoded ${decoded} after altitude selection; omit altitude_ft to broaden the draw. Unknown CWA bounds were retained; upstream-filtered counts describe only returned data.`,
           );
         notices.push(
-          `No decoded active advisories in readable sources (${scope})${input.hazard ? ` with hazard ${input.hazard}; this says nothing about other hazards. Drop the hazard filter to broaden the draw.` : '.'}${input.bbox ? ' The bbox is not the cause: the draw was already empty and the bbox never applied.' : ''}`,
+          `No decoded ${decoded} in readable sources (${scope})${asOf === undefined ? '' : ` at ${asOf}`}${input.hazard ? ` with hazard ${input.hazard}; this says nothing about other hazards. Drop the hazard filter to broaden the draw.` : '.'}${input.bbox ? ' The bbox is not the cause: the draw was already empty and the bbox never applied.' : ''}`,
         );
       }
       if (input.bbox) {
@@ -524,18 +549,26 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
           );
         if (nextOffset !== undefined) {
           ctx.enrich({ nextOffset });
-          notices.push(continuationNotice(nextOffset));
+          notices.push(
+            asOf === undefined
+              ? continuationNotice(nextOffset)
+              : `Repeat the same search and as_of with offset: ${nextOffset} to continue. Each page re-queries AWC for that anchor. Paging cannot recover rows withheld by AWC.`,
+          );
         }
       }
       if (notices.length) ctx.enrich.notice(notices.join(' '));
     }
 
     ctx.log.info('Advisories retrieved', { count: advisories.length, drawnRows: summary?.drawn });
-    return { advisories };
+    return { ...(asOf !== undefined ? { as_of: asOf } : {}), advisories };
   },
 
   format: (result) => {
-    const lines: string[] = [`**${result.advisories.length} active advisory(ies)**\n`];
+    const lines: string[] = [
+      result.as_of === undefined
+        ? `**${result.advisories.length} active advisory(ies)**\n`
+        : `**AWC archive at ${result.as_of}: ${result.advisories.length} advisory(ies)**\n`,
+    ];
     for (const a of result.advisories) {
       lines.push(
         `## ${a.advisory_type}: ${a.series_id ?? 'not reported'} — ${a.hazard ?? 'not reported'}`,

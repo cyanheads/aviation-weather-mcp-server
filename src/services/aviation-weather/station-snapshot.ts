@@ -46,6 +46,9 @@ const StationSchema = z.object({
 const SnapshotSchema = z.array(StationSchema.extend({ site: z.string().nullable() })).min(1);
 const FRESH_MS = 24 * 60 * 60 * 1000;
 
+/** IATA/FAA tokens eligible for lookup after an exact registry-ID miss. */
+export const STATION_ALIAS_CODE = /^[A-Za-z0-9]{3}$/;
+
 interface Refresh {
   controller: AbortController;
   promise: Promise<RawStationInfo[]>;

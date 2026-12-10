@@ -220,6 +220,9 @@ describe('AWC weather survey selectors', () => {
               icgTurb: [
                 { impactVar: 'ICE', intensity: 5, minAlt: 7000, maxAlt: 16000 },
                 { impactVar: 'TURB', intensity: 2, minAlt: null, maxAlt: 6000 },
+                { impactVar: 'ICE', intensity: null, minAlt: null, maxAlt: null },
+                { impactVar: 'TURB', intensity: null, minAlt: null, maxAlt: null },
+                { impactVar: 'ICE', intensity: 0, minAlt: null, maxAlt: null },
               ],
             },
             { ...period, fcstChange: 'BECMG', timeBec: period.timeTo, temp: null, icgTurb: null },
@@ -263,6 +266,14 @@ describe('AWC weather survey selectors', () => {
               icing_turbulence: [
                 { kind: 'ICE', intensity_code: 5, min_altitude_ft: 7000, max_altitude_ft: 16000 },
                 { kind: 'TURB', intensity_code: 2, min_altitude_ft: null, max_altitude_ft: 6000 },
+                { kind: 'ICE', intensity_code: null, min_altitude_ft: null, max_altitude_ft: null },
+                {
+                  kind: 'TURB',
+                  intensity_code: null,
+                  min_altitude_ft: null,
+                  max_altitude_ft: null,
+                },
+                { kind: 'ICE', intensity_code: 0, min_altitude_ft: null, max_altitude_ft: null },
               ],
             },
             {
@@ -291,6 +302,9 @@ describe('AWC weather survey selectors', () => {
       'MIN -2 °C',
       'MAX 0 °C',
       'TURB code 2, minimum unknown, maximum 6000 ft',
+      'ICE code unknown, minimum unknown, maximum unknown',
+      'TURB code unknown, minimum unknown, maximum unknown',
+      'ICE code 0, minimum unknown, maximum unknown',
       'RMK NXT FCST BY 140900Z',
     ]) {
       expect(text).toContain(fragment);

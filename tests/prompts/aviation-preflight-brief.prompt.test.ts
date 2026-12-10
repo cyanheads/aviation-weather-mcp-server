@@ -137,23 +137,19 @@ describe('aviationPreflightBrief', () => {
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
   });
 
-  it('does not send the briefing after AIRMETs the advisories tool rejects', async () => {
+  it('checks AIRMET products independently over established route boxes', async () => {
     const text = await render({ departure_icao: 'KSFO', destination_icao: 'KLAX' });
-
-    /**
-     * `aviation_get_advisories` throws `airmet_not_served`, so an advisories
-     * step that asks for AIRMETs walks the model into a hard failure partway
-     * through a brief. Naming the gap is the point — silently listing only
-     * SIGMETs would read as a route cleared of AIRMET-class hazards.
-     */
     expect(text).toMatch(/domestic SIGMETs/);
     expect(text).toContain('international SIGMETs');
     expect(text).toContain('Center Weather Advisories');
     expect(text).toContain('Read coverage and partial');
     expect(text).toContain('unlocated geometry');
     expect(text).toContain('omit or raise it');
-    expect(text).toMatch(/AIRMETs are not available/);
-    expect(text).toMatch(/do not request one/);
+    expect(text).toContain(
+      'For each established route box, call aviation_get_airmets with that bbox',
+    );
+    expect(text).toContain('If no box could be established, report the AIRMET area-assessment gap');
+    expect(text).toContain('Alaska AIRMETs carry validity intervals');
   });
 
   it('omits alternates section when alternates is not provided', async () => {

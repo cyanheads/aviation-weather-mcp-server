@@ -272,7 +272,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
       .string()
       .regex(
         /^[A-Za-z0-9]{4}$/,
-        'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For an IATA/FAA code, use aviation_find_stations with state or bbox to find the ICAO ID; do not infer a mapping.',
+        'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.',
       )
       .optional()
       .describe(

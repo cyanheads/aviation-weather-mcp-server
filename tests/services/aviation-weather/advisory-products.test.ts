@@ -81,6 +81,147 @@ const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
   result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
 
 describe('advisory product contracts', () => {
+  const asOf = '2026-12-04T10:00:00.000Z';
+  const now = new Date('2026-12-10T09:00:00Z');
+  const retentionText = 'Archive data is available for up to 30 days for date';
+
+  it('sends an identical encoded anchor while preserving product selectors and decoded validity', async () => {
+    vi.setSystemTime(now);
+    const rawSigmet = 'UHMM SIGMET P06 VALID 040820/041420';
+    feeds.isigmet = [{ ...international, seriesId: 'P06', rawSigmet, validTimeTo: 1796387640 }];
+    const result = await runToolContract(aviationGetAdvisories, {
+      as_of: asOf,
+      hazard: 'TS',
+      altitude_ft: 25000,
+    });
+    const date = '&date=2026-12-04T10%3A00%3A00.000Z';
+    expect(http.mock.calls.map(([url]) => String(url))).toEqual([
+      `https://aviationweather.gov/api/data/airsigmet?format=json&hazard=conv&level=250${date}`,
+      `https://aviationweather.gov/api/data/isigmet?format=json&hazard=ts&level=250${date}`,
+      `https://aviationweather.gov/api/data/cwa?format=json&hazard=ts${date}`,
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      as_of: asOf,
+      notice: expect.stringContaining('can differ from the original bulletin'),
+      advisories: expect.arrayContaining([
+        expect.objectContaining({
+          series_id: 'P06',
+          valid_to: '2026-12-04T12:34:00.000Z',
+          raw_text: rawSigmet,
+        }),
+      ]),
+    });
+    expect(textOf(result)).toContain(asOf);
+    expect(textOf(result)).toContain('can differ from the original bulletin');
+    expect(textOf(result)).toContain('2026-12-04T12:34:00.000Z');
+    expect(textOf(result)).toContain(rawSigmet);
+    expect(textOf(result)).not.toContain('active advisory(ies)');
+  });
+
+  it('treats a historical 204 as empty at the stated anchor', async () => {
+    vi.setSystemTime(now);
+    http.mockImplementation(async () => new Response(null, { status: 204 }));
+    const result = await runToolContract(aviationGetAdvisories, { as_of: asOf });
+    expect(result.structuredContent).toMatchObject({
+      advisories: [],
+      as_of: asOf,
+      partial: false,
+      notice: expect.stringContaining(asOf),
+      coverage: [{ drawn: 0 }, { drawn: 0 }, { drawn: 0 }],
+    });
+    expect(textOf(result)).toContain(asOf);
+    expect(textOf(result)).not.toContain('active advisory(ies)');
+  });
+
+  it('discloses that an unavailable archive established no coverage at the anchor', async () => {
+    vi.setSystemTime(now);
+    http.mockImplementation(async () =>
+      Response.json({ status: 'error', error: 'PRIVATE' }, { status: 400 }),
+    );
+    const result = await runToolContract(aviationGetAdvisories, { as_of: asOf, hazard: 'VA' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        message: expect.stringContaining(asOf),
+        data: {
+          reason: 'advisory_sources_failed',
+          retryable: true,
+          recovery: { hint: expect.stringContaining('no weather absence') },
+        },
+      },
+    });
+    expect(textOf(result)).toContain(asOf);
+    expect(textOf(result)).toContain('no advisory coverage was established');
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+    expect(http.mock.calls.map(([url]) => String(url))).toEqual([
+      `https://aviationweather.gov/api/data/isigmet?format=json&hazard=va&date=${encodeURIComponent(asOf)}`,
+    ]);
+  });
+
+  it.each([true, false])(
+    'preserves explicit archive retention failure with readable sister leg: %s',
+    async (survives) => {
+      vi.setSystemTime(now);
+      http.mockImplementation(async (url: string) => {
+        if (url.includes('/airsigmet?'))
+          return Response.json({ status: 'error', error: retentionText }, { status: 400 });
+        if (survives && url.includes('/cwa?')) return new Response(null, { status: 204 });
+        return Response.json({ status: 'error', error: 'PRIVATE' }, { status: 400 });
+      });
+      const result = await runToolContract(aviationGetAdvisories, { as_of: asOf });
+      if (survives) {
+        expect(result.structuredContent).toMatchObject({
+          partial: true,
+          coverage: [
+            { status: 'failed', drawn: null, message: expect.stringContaining('retention') },
+            { status: 'failed', drawn: null, message: expect.stringContaining('archive') },
+            { status: 'ok', drawn: 0 },
+          ],
+        });
+        expect(textOf(result)).toContain('retention');
+        expect(textOf(result)).toContain(asOf);
+      } else {
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'outside_retention',
+              recovery: { hint: expect.stringContaining('past 30 days') },
+            },
+          },
+        });
+        expect(textOf(result)).toContain('outside_retention');
+        expect(textOf(result)).toContain('past 30 days');
+      }
+      expect(JSON.stringify(result)).not.toContain('PRIVATE');
+      expect(http).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it.each([
+    ['2026-12-10T09:00:01Z', 'future_as_of'],
+    ['2026-11-10T08:59:59Z', 'outside_retention'],
+  ])('rejects %s before requesting AWC coverage', async (anchor, reason) => {
+    vi.setSystemTime(now);
+    const result = await runToolContract(aviationGetAdvisories, { as_of: anchor });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason, recovery: { hint: expect.any(String) } } },
+    });
+    expect(textOf(result)).toContain(reason);
+    expect(http).not.toHaveBeenCalled();
+  });
+  it('uses date-less product URLs and leaves the current response unanchored', async () => {
+    http.mockImplementation(async () => new Response(null, { status: 204 }));
+    const result = await runToolContract(aviationGetAdvisories, {});
+    expect(http.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://aviationweather.gov/api/data/airsigmet?format=json',
+      'https://aviationweather.gov/api/data/isigmet?format=json',
+      'https://aviationweather.gov/api/data/cwa?format=json',
+    ]);
+    expect(result.structuredContent).not.toHaveProperty('as_of');
+    expect(textOf(result)).toContain('**0 active advisory(ies)**');
+    expect(textOf(result)).toContain(
+      'No decoded active advisories in readable sources (sigmet, isigmet, cwa).',
+    );
+  });
   it.each(['TS', 'CONVECTIVE'] as const)(
     'keeps source-native thunderstorm output and independent failure for alias %s',
     async (hazard) => {
@@ -502,7 +643,7 @@ describe('advisory product contracts', () => {
     expect(result.structuredContent).toMatchObject({
       advisories: [{ raw_text: domestic.rawAirSigmet }],
     });
-    expect(textOf(result)).toContain('````text\n' + domestic.rawAirSigmet + '\n````');
+    expect(textOf(result)).toContain(`\`\`\`\`text\n${domestic.rawAirSigmet}\n\`\`\`\``);
   });
   it('draws independent domestic, international and CWA products by default', async () => {
     const result = await runToolContract(aviationGetAdvisories, {});
@@ -864,6 +1005,7 @@ describe('advisory product contracts', () => {
     });
   });
   it('propagates caller cancellation and aborts every live independent leg', async () => {
+    vi.setSystemTime(now);
     const controller = new AbortController();
     let aborted = 0;
     http.mockImplementation(
@@ -880,7 +1022,7 @@ describe('advisory product contracts', () => {
         }),
     );
     const pending = svc.fetchAdvisories(
-      { advisoryType: 'all' },
+      { advisoryType: 'all', asOf },
       createMockContext({ signal: controller.signal }),
     );
     await Promise.resolve();
@@ -892,18 +1034,21 @@ describe('advisory product contracts', () => {
     expect(aborted).toBe(3);
   });
   it('retries transient source failures without re-fetching healthy independent legs', async () => {
+    vi.setSystemTime(now);
     let attempts = 0;
     http.mockImplementation(async (url: string) => {
       if (url.includes('/isigmet?') && ++attempts < 3)
         return new Response('unavailable', { status: 503, headers: { 'retry-after': '0' } });
       return new Response(JSON.stringify(url.includes('/isigmet?') ? [international] : []));
     });
-    const result = await runToolContract(aviationGetAdvisories, {});
+    const result = await runToolContract(aviationGetAdvisories, { as_of: asOf });
     expect(result.structuredContent).toMatchObject({
       partial: false,
       advisories: [{ source: 'isigmet' }],
     });
     expect(attempts).toBe(3);
+    for (const [url] of http.mock.calls)
+      expect(new URL(String(url)).searchParams.get('date')).toBe(asOf);
     expect(http.mock.calls.filter(([url]) => String(url).includes('/airsigmet?'))).toHaveLength(1);
     expect(http.mock.calls.filter(([url]) => String(url).includes('/cwa?'))).toHaveLength(1);
   });

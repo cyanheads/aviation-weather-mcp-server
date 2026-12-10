@@ -64,7 +64,7 @@ export interface RawTafForecastPeriod {
   icgTurb?:
     | {
         impactVar: string;
-        intensity: number;
+        intensity?: number | null;
         minAlt?: number | null;
         maxAlt?: number | null;
       }[]
@@ -295,7 +295,7 @@ export interface NormalizedTafPeriod {
   from: string; // ISO 8601
   icing_turbulence: {
     kind: string;
-    intensity_code: number;
+    intensity_code: number | null;
     min_altitude_ft: number | null;
     max_altitude_ft: number | null;
   }[];
@@ -474,6 +474,10 @@ export interface AdvisorySummary {
 }
 
 export interface NormalizedStation {
+  /** Published alias fields that matched a requested code after exact lookup. */
+  alias_matches?: { code: string; fields: ('iataId' | 'faaId')[] }[];
+  /** The row was supplied by the alias snapshot alone, without a stationinfo match. */
+  aliasOnly?: true;
   country: string;
   data_types: string[];
   /** Null when the station carries no elevation upstream; 0 is a sea-level site. */
@@ -484,9 +488,8 @@ export interface NormalizedStation {
   /**
    * The registry's own identifier, and the only one every entry carries — 375 of
    * 1,600 rows across four live bbox draws have null ICAO, IATA, and FAA IDs.
-   * A `stationinfo` lookup resolves against this field case-insensitively, so it
-   * is what a requested ID reconciles against; the IATA and FAA aliases resolve
-   * nothing (`SEA` returns no row even though KSEA's entry carries it).
+   * A `stationinfo` lookup resolves against this field case-insensitively.
+   * Snapshot alias matches carry their own provenance for reconciliation.
    *
    * Carried for that reconciliation and deliberately absent from the tool's
    * output schema, which strips it — publishing it would change the `stations`
