@@ -172,8 +172,7 @@ Location guards precede named-mode conflicts for paging or category selection. A
 requested:    string[]        // station_ids mode — station IDs as requested
 returned:     string[]        // station_ids mode — distinct station IDs present in the result, counted per station not per row
 partial:      boolean         // station_ids mode — true when a requested station returned nothing
-missing:      string[]        // station_ids mode — completed misses only
-unchecked_aliases?: string[]  // alias checks prevented by snapshot unavailability
+missing:      string[]        // station_ids mode — only when non-empty
 truncated:    boolean         // area modes, and capped named draws
 shown:        number          // stations returned after selection and paging
 surveyed:     number          // area calls with flight_category, before that filter
