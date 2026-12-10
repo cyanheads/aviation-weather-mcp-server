@@ -9,7 +9,8 @@
 | `aviation_get_metar` | Current or historical observations. Surveys retain the latest observation per drawn station. | `station_ids` (1–10), `bbox`, or `state`. Optional `as_of` and `hours`. Surveys also accept `flight_category`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
 | `aviation_get_taf` | Current or historically issued forecasts with decoded periods and the raw bulletin. | `station_ids` (1–4), `bbox`, or `state`. Optional `as_of`. Surveys also accept `offset` and `limit`. | `readOnlyHint: true, idempotentHint: true` |
 | `aviation_get_pireps` | Current or historical pilot reports near an airport or within a bounding box. | `station_id` with optional `distance_nm`, or `bbox`. Optional `as_of`, `hours`, `altitude_min_ft`, `altitude_max_ft`, `min_intensity`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
-| `aviation_get_advisories` | Domestic/international SIGMETs and CWAs with independent coverage, decoded fields, geometry and original bulletins. | Optional `advisory_type`, `hazard`, `bbox`, `altitude_ft`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
+| `aviation_get_advisories` | Domestic/international SIGMETs and CWAs with independent coverage, decoded fields, geometry and original bulletins. | Optional `as_of`, `advisory_type`, `hazard`, `bbox`, `altitude_ft`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
+| `aviation_get_airmets` | CONUS G-AIRMET forecast slices and current Alaska AIRMETs with source-specific timing and geometry. | Optional `product`, `forecast_hour`, `hazard`, `bbox`, `offset`, `limit`. | `readOnlyHint: true, idempotentHint: true` |
 | `aviation_find_stations` | Resolve a registry identifier or discover stations by location. | `station_ids`, `bbox`, or `state`. Area modes accept `offset` and `limit`. | `readOnlyHint: true, idempotentHint: true, openWorldHint: false` |
 
 ### Resources
@@ -28,7 +29,7 @@ All six args are strings: `prompts/get` carries arguments as `{ [key: string]: s
 
 ## Overview
 
-Aviation weather from the NWS Aviation Weather Center (aviationweather.gov) — METARs, TAFs, PIREPs, domestic/international SIGMETs and CWAs. AIRMETs are not served. Keyless, no authentication required. Covers the AWC Data API at `https://aviationweather.gov/api/data/`.
+Aviation weather from the NWS Aviation Weather Center (aviationweather.gov) — METARs, TAFs, PIREPs, domestic/international SIGMETs and CWAs. CONUS G-AIRMETs and Alaska AIRMETs are served separately. Keyless, no authentication required. Covers the AWC Data API at `https://aviationweather.gov/api/data/`.
 
 **Audience:** Pilots (GA and commercial), flight dispatchers, drone operators, aviation enthusiasts, and agents answering questions like "What's the weather at KSEA?", "Is it VFR at my destination?", "Any SIGMETs along this route?"
 
@@ -39,10 +40,10 @@ Aviation weather from the NWS Aviation Weather Center (aviationweather.gov) — 
 ## Requirements
 
 - Keyless REST — no API key or auth required
-- Primary data types: METAR, TAF, PIREP, domestic SIGMET (`/airsigmet`), international SIGMET (`/isigmet`), and CWA (`/cwa`). AIRMET products are not read
+- Primary data types: METAR, TAF, PIREP, domestic SIGMET (`/airsigmet`), international SIGMET (`/isigmet`), and CWA (`/cwa`). `/gairmet` supplies CONUS forecasts and `/airmet` Alaska AIRMETs
 - All endpoints return JSON when `format=json` is passed; raw coded text is also available but not used (we surface `rawOb`/`rawTAF`/`rawAirSigmet` directly in structured output)
 - METAR/TAF and international SIGMET coverage are global; PIREPs, domestic SIGMETs and CWAs are US-centric
-- Station IDs are ICAO format (`KSEA`, `KJFK`, etc.); the `stationinfo` endpoint accepts ICAO IDs only and returns IATA/FAA aliases in each record
+- Station IDs are ICAO format (`KSEA`, `KJFK`, etc.); `stationinfo` accepts registry IDs, including non-airport identifiers. The US snapshot supplies published IATA and FAA aliases
 - No geocoding in the API — inputs must be ICAO IDs or coordinates/bbox
 - Flight category (VFR/MVFR/IFR/LIFR) is returned directly by the METAR endpoint as `fltCat` — no need to compute client-side
 - Rate limits: not documented; keyless public API — implement retry with backoff
@@ -53,7 +54,7 @@ Aviation weather from the NWS Aviation Weather Center (aviationweather.gov) — 
 
 | Service | Wraps | Used By |
 |:--------|:------|:--------|
-| `aviation-weather-service` | AWC Data API (`https://aviationweather.gov/api/data/`) | All 5 tools |
+| `aviation-weather-service` | AWC Data API (`https://aviationweather.gov/api/data/`) | All 6 tools |
 
 Single service, single upstream. The service handles HTTP fetch with timeout, retry with exponential backoff, and response parsing/normalization. All tools route through it.
 
@@ -95,12 +96,14 @@ Each step is independently testable.
 | AIRSIGMET | list active, narrowed upstream by hazard and client-side by bbox | `GET /airsigmet?format=json&hazard=` |
 | International SIGMET | list active, narrowed upstream by hazard and client-side by bbox | `GET /isigmet?format=json&hazard=` |
 | CWA | list active, narrowed upstream by hazard and client-side by bbox | `GET /cwa?format=json&hazard=` |
+| G-AIRMET | CONUS forecast slice | `GET /gairmet?format=json&fore=` |
+| Alaska AIRMET | Current hazard areas and validity intervals | `GET /airmet?format=geojson` |
 
 ---
 
 ## Tool Design Details
 
-**Historical anchors.** METAR, TAF, and PIREP accept `as_of` as an ISO 8601 UTC calendar timestamp with seconds, optional milliseconds and a required `Z`. The service sends the validated anchor as AWC's `date`. `future_as_of` and `outside_retention` distinguish invalid time ranges from an in-range empty draw. The 30-day anchor window is checked before upstream work, and an explicit upstream retention rejection retains the same reason. Omitted anchors keep current queries and their existing defaults.
+**Historical anchors.** METAR, TAF, PIREP and SIGMET/CWA advisories accept `as_of` as an ISO 8601 UTC calendar timestamp with seconds, optional milliseconds and a required `Z`. The service sends the validated anchor as AWC's `date`. `future_as_of` and `outside_retention` distinguish invalid time ranges from an in-range empty draw. The 30-day anchor window is checked before upstream work, and an explicit upstream retention rejection retains the same reason. Omitted anchors keep current queries and their existing defaults.
 
 **Weather state selection.** METAR and TAF send `ids=@ST` for the 50 US states and DC, with case-independent input. They report the available weather draw. The complete state member list comes from the separate station registry.
 
@@ -169,7 +172,8 @@ Location guards precede named-mode conflicts for paging or category selection. A
 requested:    string[]        // station_ids mode — station IDs as requested
 returned:     string[]        // station_ids mode — distinct station IDs present in the result, counted per station not per row
 partial:      boolean         // station_ids mode — true when a requested station returned nothing
-missing:      string[]        // station_ids mode — only when non-empty
+missing:      string[]        // station_ids mode — completed misses only
+unchecked_aliases?: string[]  // alias checks prevented by snapshot unavailability
 truncated:    boolean         // area modes, and capped named draws
 shown:        number          // stations returned after selection and paging
 surveyed:     number          // area calls with flight_category, before that filter
@@ -225,7 +229,7 @@ forecast_periods: [{
 raw_taf: string              // rawTAF
 ```
 
-Exactly one location selector is required. Historical TAF requests pair `date` with `time=issue`. A forecast can be issued by the anchor and begin after it. The returned validity window and period boundaries are preserved. `transition_end` gives the end of a BECMG transition independently of the period's `to`. Temperature extrema retain their own timestamps. Icing and turbulence preserve source kind and intensity codes, with null for missing altitude bounds. Empty arrays mean AWC supplied no decoded elements.
+Exactly one location selector is required. Historical TAF requests pair `date` with `time=issue`. A forecast can be issued by the anchor and begin after it. The returned validity window and period boundaries are preserved. `transition_end` gives the end of a BECMG transition independently of the period's `to`. Temperature extrema retain their own timestamps. Icing and turbulence preserve source kind and numeric intensity codes, including zero. Missing intensity and altitude bounds are null. Empty arrays mean AWC supplied no decoded elements.
 
 `wind.speed_kt` is null when the period carries no wind element — a TEMPO or PROB group amending only visibility, weather, or cloud, which is 13% of live CONUS forecast periods. `wdir` is null on exactly those, and the string `VRB` on a variable wind that does carry a speed; both normalize to `direction_deg: null`, so `speed_kt` is what separates "no wind forecast" from "variable". 0 kt stays a forecast calm.
 
@@ -344,6 +348,7 @@ When a capped page is then emptied by the altitude filter, `no_pireps_found` say
 **Input schema:**
 ```
 advisory_type: z.enum(['sigmet', 'isigmet', 'cwa', 'airmet', 'all']).default('all')
+as_of?: string  // AWC point-in-time selection for each applicable source
 hazard: z.enum(['CONVECTIVE', 'TURBULENCE', 'ICING', 'IFR', 'TS', 'MTW', 'DS', 'SS', 'TC', 'VA', 'PCPN', 'UNK', 'MTN OBSCN', 'SURFACE WIND', 'LLWS']).optional()
 bbox: z.object({ minLat, minLon, maxLat, maxLon }).optional() // ordered input; bounding-envelope overlap on every source geometry part
 altitude_ft: z.number().min(0).optional() // finite feet MSL, nearest-100-ft rounding
@@ -370,7 +375,7 @@ geometry: { kind: string | null, parts: Point[][] } | null // source-native kind
 **Error contract:**
 ```
 { reason: 'invalid_bbox', code: ValidationError, when: 'The bounding box is inverted', recovery: 'Ensure minLat <= maxLat and minLon <= maxLon.' }
-{ reason: 'airmet_not_served', code: ValidationError, when: 'advisory_type "airmet", or MTN OBSCN/SURFACE WIND/LLWS', recovery: 'Use SIGMET/CWA selections; AIRMET information lives on separate G-AIRMET and textual AIRMET products.' }
+{ reason: 'airmet_not_served', code: ValidationError, when: 'advisory_type "airmet", or MTN OBSCN/SURFACE WIND/LLWS', recovery: 'Use aviation_get_airmets for CONUS G-AIRMETs and Alaska text AIRMETs.' }
 { reason: 'hazard_not_supported', code: ValidationError, when: 'No selected source supports the hazard', recovery: 'Choose a compatible product/hazard pair or omit the hazard.' }
 { reason: 'advisory_sources_failed', code: ServiceUnavailable, when: 'Every applicable source failed', recovery: 'Retry later or request one product separately; no weather absence was established.' }
 ```
@@ -419,6 +424,7 @@ Exactly one of `station_ids`, `bbox`, or `state` is required.
 icao_id: string | null
 iata_id: string | null
 faa_id: string | null
+alias_matches?: { code: string, fields: ('iataId' | 'faaId')[] }[]  // named lookups resolved through published aliases
 name: string
 lat / lon: number
 elevation_ft: number | null  // null when no elevation is on file upstream; 0 is a sea-level site
@@ -430,7 +436,8 @@ magnetic_declination?: { degrees: number | null, source: string } | null  // sou
 
 **Error contract:**
 ```
-{ reason: 'station_not_found', code: NotFound, when: 'None of the requested IDs match any known station, or the bbox or state search found none', recovery: mode-agnostic in the contract; the throw site sends a hint branched on the mode — an identifier lookup keeps "A lookup matches the registry's own identifier … (KSEA, not SEA). Use bbox or state to discover identifiers by location.", a bbox search is told to widen the box, and a state search to use an explicit bbox — decision 18 }
+{ reason: 'station_not_found', code: NotFound, when: 'Exact and eligible US alias searches completed without matches, or an area search found no stations.' }
+{ reason: 'alias_lookup_unavailable', code: ServiceUnavailable, when: 'No exact result and the US alias snapshot could not be checked.', recovery: 'Retry the named lookup.' }
 { reason: 'missing_search_criteria', code: ValidationError, when: 'None of station_ids, bbox, or state provided', recovery: 'Provide exactly one of station_ids, bbox, or state.' }
 { reason: 'conflicting_location', code: ValidationError, when: 'More than one of station_ids, bbox, or state provided', recovery: 'Provide exactly one location mode per call.' }
 { reason: 'invalid_bbox', code: ValidationError, when: 'The bounding box is inverted', recovery: 'Ensure minLat <= maxLat and minLon <= maxLon.' }
@@ -442,7 +449,7 @@ magnetic_declination?: { degrees: number | null, source: string } | null  // sou
 
 `conflicting_location` is checked ahead of `invalid_state`, so combining a bogus `state` with another location mode reports the mode conflict. `conflicting_limit` is checked last of the input guards, so a location-mode mistake is always reported ahead of a filter mistake — the order `aviation_get_pireps` uses for `conflicting_distance`. `upstream_rejected` is not an input guard: it is raised from the upstream call itself, and only for the one classification a malformed request produces (decision 28).
 
-**Enrichment contract** — three disclosures on disjoint modes (decisions 18, 22, 24, and 36):
+**Enrichment contract** — disclosures by lookup mode (decisions 18, 22, 24, and 36):
 ```
 truncated:    boolean         // always — true when the draw hit the 400-row upstream cap
 shown:        number          // always — stations returned, after any state filter and any limit
@@ -453,12 +460,13 @@ matched:      number          // pre-page matches when matches were withheld or 
 nextOffset?:  number          // only when more matches remain in the available draw
 requested:    string[]        // station_ids mode — the identifiers as the caller spelled them, trimmed
 returned:     string[]        // station_ids mode — the requested identifiers that resolved
-partial:      boolean         // station_ids mode — true when a requested identifier resolved to nothing
-missing:      string[]        // station_ids mode — only when non-empty
+partial:      boolean         // station_ids mode — true when a requested identifier was missing or its alias lookup was unavailable
+missing:      string[]        // station_ids mode — completed misses only
+unchecked_aliases?: string[]  // alias checks prevented by snapshot unavailability
 notice:       string          // whichever disclosures fired — cap, limit, more than 110 area stations with no limit, missing identifiers, or unavailable supplementary variation
 ```
 
-Only `bbox` can reach the stationinfo row cap. Both `bbox` and `state` accept a `limit` and carry the size sentence; only `station_ids` has a request to reconcile. `returned` and `missing` deduplicate case-insensitively under the first token spelling, matching the registry's own `id`. Commas split entries before per-token trimming, and the expanded list retains the twenty-identifier bound; empty tokens and excess tokens raise `invalid_station_ids` after the existing mode/limit guards.
+Only `bbox` can reach the stationinfo row cap. Both `bbox` and `state` accept a `limit` and carry the size sentence; only `station_ids` has a request to reconcile. `returned` and `missing` deduplicate case-insensitively under the first token spelling, distinguishing exact matches from aliases reported by `alias_matches`. Commas split entries before per-token trimming, and the expanded list retains the twenty-identifier bound; empty tokens and excess tokens raise `invalid_station_ids` after the existing mode/limit guards.
 
 Bbox cap detection reads the drawn row count before any limit. State snapshots are complete and always set `truncated: false`; `upstreamRows` remains advertised for compatibility but is not emitted by state mode. An empty valid state selection stays `station_not_found`; a failed snapshot fetch or validation is an upstream availability error, never an empty result.
 
@@ -472,7 +480,7 @@ The AWC METAR endpoint returns `fltCat` directly in the JSON response. Initial a
 **2. The AIRSIGMET endpoint has no type filter, and serves no AIRMETs at all.**
 During live probing, `type=airmet` and `type=sigmet` returned the same 15 convective SIGMETs. That was first read as fair weather — no AIRMETs active at query time — and the reading was wrong. `/airsigmet` defines no `type` parameter, and the AWC API answers HTTP 200 while silently dropping query keys it does not recognize, so the filter never applied; the deprecated plural `types=` is equally inert. Re-probed with `hazard=conv`, the bodies with `type=airmet`, with `types=airmet`, and with neither are byte-identical, while `hazard=turb` returns 204 and `hazard=nonsense` returns 400 — the endpoint honors the parameters it defines, so `type=` is being dropped rather than applied and matched.
 
-The endpoint cannot return an AIRMET under any parameter: its schema titles it "Domestic SIGMETs" and pins `airSigmetType` to `enum: [SIGMET]`. CONUS text AIRMETs no longer exist — NWS Service Change Notice 24-92 retired them effective 2025-01-27 1900Z in favor of the Graphical AIRMET, with Alaska and Hawaii unaffected — and AWC serves the replacements on separate endpoints (`/gairmet`, `/airmet`) whose shapes do not fit this tool's output schema. So the dead `type=` key comes out of the URL, and an AIRMET request is rejected with a typed reason instead of being answered with SIGMETs. Restoring the capability behind real sources is #29.
+The endpoint cannot return an AIRMET under any parameter: its schema titles it "Domestic SIGMETs" and pins `airSigmetType` to `enum: [SIGMET]`. CONUS text AIRMETs no longer exist — NWS Service Change Notice 24-92 retired them effective 2025-01-27 1900Z in favor of the Graphical AIRMET, with Alaska and Hawaii unaffected — and AWC serves the replacements on separate endpoints (`/gairmet`, `/airmet`) whose shapes do not fit this tool's output schema. So the dead `type=` key comes out of the URL, and an AIRMET request is rejected with a typed reason instead of being answered with SIGMETs. `aviation_get_airmets` serves these products independently (decision 41).
 
 **3. No geocoding — ICAO IDs are the interface.**
 The AWC Data API does not geocode. All tools take ICAO station IDs or coordinates as input. `aviation_find_stations` provides the lookup from human-readable names via bbox/state queries. Agents needing "nearest airport to lat/lon" should chain with `openstreetmap-mcp-server`.
@@ -580,7 +588,7 @@ What the rule changed:
 | `aviation_get_pireps` | Cap guidance, and the recovery for an altitude-emptied capped page | Scoped by mode and by the `hours` minimum |
 | `aviation_get_pireps` | `no_pireps_found` hints (plain, upstream-narrowed, altitude-emptied) and its contract recovery | Scoped by mode and by the `hours` and `distance_nm` maxima; the radial hint with both levers usable is unchanged |
 | `aviation_get_metar` | Cap guidance | Leads with the quadrants at `hours: 1` |
-| `aviation_get_metar` | Empty-area hint, the missing-station notice, and the `no_stations_found` contract | Drop "raise hours" / "Widen hours" at the maximum of 720 |
+| `aviation_get_metar` | Empty named or area hint, the missing-station notice, and the `no_stations_found` contract | Drop "raise hours" / "Widen hours" at the maximum of 720 |
 | `aviation_get_metar` | Filter-emptied notice | Says only "Drop" when all four categories were named |
 | `aviation_find_stations` | `station_not_found` | Branched by mode: an area search is told to widen the box or use an explicit bbox, not to "use bbox or state"; an identifier lookup keeps its hint |
 
@@ -659,9 +667,9 @@ That split is what the two tools' wording follows. They state a reported clear s
 **22. `aviation_find_stations` names the cause of a missing identifier, because here there is only one.**
 Decision 17 kept the weather tools' `missing` flat and their notice cause-free: a station can drop out of a METAR or TAF batch three ways and the response cannot tell them apart. Neither ambiguating cause exists on `stationinfo`. The endpoint accepts only `ids`, `bbox`, and `format` — no lookback window a station can fall outside of — and it returns a registered station's row whatever products that station carries; `KAWO` comes back on its `siteType: ["METAR"]` entry regardless of whether it has reported anything. A 20-ID batch of 17 valid identifiers returns all 17, so batch position and size cost nothing either. One cause remains and it is assertable: the identifier did not resolve to a row in the AWC station registry.
 
-*The claim stops at the registry.* `EGTF` (Fairoaks) and `LFOX` (Étampes) are real ICAO-identified aerodromes that answer HTTP 204, so absence from AWC's station list says nothing about whether the airport exists, and the notice says so. It also splits the two fixes, which is the part decision 17 could not afford: an identifier that is not four letters cannot reach the registry at all — `SEA` is Seattle-Tacoma's IATA code and resolves nothing even though KSEA's entry carries it — while an ICAO-shaped identifier the registry does not carry wants a `bbox` or `state` search instead. Both are decidable from what the handler already holds; the equivalent split on the weather tools would have cost a second upstream request and still failed.
+A registry miss does not establish whether an aerodrome exists. For three-character codes, distinguish a completed US alias search from an unavailable snapshot.
 
-*Reconciliation matches the registry's own `id`, and every other key is wrong.* Upstream reorders results alphabetically, so array position mismatches; it case-folds, so exact strings report `ksea` missing; it de-duplicates, so counts report a phantom gap; and 375 of 1,600 rows across four bbox draws carry null ICAO, IATA, and FAA identifiers, so `icao_id` reports an identifier-less station that did resolve. `id` is present on every row and equals `icaoId` wherever that is non-null (0 divergences in 1,600). The IATA and FAA aliases are deliberately not matched — doing so would resolve a requested `SEA` against KSEA's own alias and hide the exact miss the disclosure exists to name. `NormalizedStation` carries `id` for this and the output schema does not publish it, which keeps the `stations` payload unchanged; publishing it would also give the identifier-less rows something to be addressed by, and is left to its own change.
+Exact reconciliation compares normalized registry `id` values. ICAO, IATA and FAA fields can all be null for a valid station. For an unresolved three-character code, separately report matches on the US snapshot’s published alias fields. Keep every station sharing the code and identify which fields matched.
 
 *The whole-batch miss stays an error.* When nothing resolves, AWC answers HTTP 204, the service maps it to an empty array, and `station_not_found` fires with its recovery hint before any reconciliation runs — as do `missing_search_criteria`, `conflicting_location`, `invalid_bbox`, and `invalid_state`, in their existing order.
 
@@ -728,7 +736,7 @@ Where AWC still rejects a request the framework's status ladder classifies the 4
 **29. A lookup matches the registry's own identifier, and only one wrong shape is diagnosable.**
 The tool advertised that station IDs "must be 4-letter ICAO format" and that "the upstream API only accepts ICAO format." Both are false, and decision 27 had already committed to the opposite by imposing no shape at the schema. `stationinfo?ids=NUET2` (a mesonet site) and `ids=46114` (an NDBC buoy) each return their row; what the lookup matches is the registry's own `id`, which for an airport happens to be its ICAO identifier and for other sites is whatever that site carries. The description, the field description, the `station_not_found` recovery hint, and the README now say that instead. Nothing about the schema or the request changed — the tool was describing itself wrongly, on the exact field this batch reworked, while the same release documented the opposite.
 
-*The unresolved-identifier guidance splits on IATA, not on length.* It used to divide the missing identifiers into ICAO-shaped and everything else, telling the second group their format was wrong. Under a registry-`id` match that is a misdiagnosis: an unresolved four-character identifier and an unresolved five-character one are both simply absent, and `ids=46999` answers the same HTTP 204 as an unlisted ICAO identifier, so shape was never the discriminator. One shape is still worth naming on its own — a 3-letter IATA code never resolves, even for a station whose entry lists one — so that case keeps its own line and everything else is reported as absent from the registry.
+An unresolved three-character code is eligible for US alias lookup. After a complete alias miss, geographic discovery remains available. If the snapshot failed, the caller needs to know the lookup was incomplete.
 
 *This is the ordering change's consequence, which is why it lands here rather than later.* Decision 26 moved identifier-less sites into the visible tail of a limited result. A caller who meets a buoy there and tries to look it up by the identifier they were shown was, until this change, told by the tool's own description that only ICAO identifiers resolve.
 
@@ -754,7 +762,7 @@ The tool advertised that station IDs "must be 4-letter ICAO format" and that "th
 **31. Weather station identifiers are four ASCII letters or digits, accepted in either case and normalized to uppercase.**
 The weather tools and preflight identifier arguments advertise `/^[A-Za-z0-9]{4}$/`. Digits preserve AWC's US airport identifiers (`K0S9`, `KS52`, and TAF station `K36U`); accepting either ASCII case matches AWC's case-insensitive lookup. Validation precedes normalization, so Unicode case expansions such as `kßa` cannot become an accepted `KSSA`. Each handler uppercases before querying or reconciling, and the prompt uppercases before generating every call and header. Exact-string reconciliation therefore compares canonical IDs without reporting a lowercase request as missing.
 
-Three- and five-character values remain invalid. Direct IDs retain their whitespace rejection, while comma-separated alternates retain surrounding whitespace support. Shape errors name `KSEA` and `K0S9` and direct an IATA/FAA caller to `aviation_find_stations` with `state` or `bbox`; no mapping is inferred. Station finder's broader registry-ID grammar is unchanged (decision 27).
+Three- and five-character values remain invalid. Direct IDs retain their whitespace rejection, while comma-separated alternates retain surrounding whitespace support. Shape errors name `KSEA` and `K0S9` and direct an IATA/FAA caller to `aviation_find_stations` with the original code for a US alias lookup, or `bbox` for geographic discovery. Station finder's broader registry-ID grammar is unchanged (decision 27).
 
 An identifier AWC's PIREP endpoint does not know meets the declared `station_not_recognized` reason rather than a bare 400 (decision 33).
 
@@ -848,16 +856,18 @@ The service resolves the primary stationinfo position without the optional airpo
 
 Coordinate lookup has one attempt and a three-second total budget. Missing or invalid positions and operational lookup outages keep the existing `id`/integer-`distance` request available with an explicit unverified-radius notice on both response surfaces; stationinfo membership alone never proves a PIREP center invalid. Only the legacy PIREP endpoint's location rejection yields `station_not_recognized`. Caller cancellation and programmer errors propagate. One shared `max(45000, AWC_TIMEOUT_MS)` millisecond deadline includes resolution, candidate draws, retries, backoff, and body reads, preserving configured PIREP per-attempt timeouts. Default configuration stays below the 60-second MCP budget; a configured 60-second attempt requires a corresponding client budget.
 
+**41. Serve AIRMETs independently of SIGMETs and CWAs.** A CONUS G-AIRMET describes one forecast slice. An Alaska AIRMET describes a validity interval. `aviation_get_airmets` preserves those source-specific times and geometry types. The existing advisory selector continues to return SIGMETs and CWAs. Both tools report unavailable source coverage separately from readable empty draws.
+
 ## Known Limitations
 
 - **Coverage:** METAR/TAF and international SIGMETs are global; PIREPs, domestic SIGMETs and CWAs are US-centric.
 - **Recency:** METARs are typically 20–60 min old. TAFs are 6–30 hour forecasts. PIREPs are real-time but sparse. Advisory set reflects only currently active products.
-- **Historical range:** METAR, TAF and PIREP anchors are limited to the last 30 days. Actual report availability depends on AWC and the selected product. Advisories describe currently active products.
+- **Historical range:** METAR, TAF, PIREP and SIGMET/CWA anchors are limited to the last 30 days. Actual report availability depends on AWC and the selected product. Without an anchor the advisory feeds return their current selection.
 - **400-row upstream cap:** Cap detection uses the raw draw before selection. METAR applies it even to named lookbacks. Complete state registry snapshots use a separate source. For advisories, inspect per-source coverage. See decisions 18, 34, 38 and 39.
 - **A dense METAR box is thinned by station priority:** `/metar` drops lower-priority stations from a crowded bbox draw independently of the 400-row cap, and marks it nowhere in the response. A live `{40,-10,60,20}` box at `hours=1` drew 316 rows over 159 stations — under the cap, so `truncated: false` — while its four quadrants union to 298 stations; all 139 interior stations the parent draw missed carry AWC `priority: 4`, and the stations it did keep carry 0–3. It is density-driven and it recurses, so a quadrant dense enough is thinned in turn, while a small box is provably complete. No count or field in a single draw detects it, so `truncated: false` claims only that the cap was not reached (decision 34), and tiling the box into smaller ones and unioning the results is what recovers the missing stations.
 - **Paging scope:** `nextOffset` continues through the currently available matches. It cannot reach beyond AWC's cap or guarantee the same draw on the next call. No tool defaults a limit (decision 36).
 - **Not an official briefing:** This data does not constitute a regulatory-compliant preflight weather briefing. Pilots flying IFR or in controlled airspace must use an authorized source.
-- **Advisory scope:** `/airsigmet` domestic SIGMETs, `/isigmet` international SIGMETs and `/cwa` Center Weather Advisories are independent products. SIGMET feeds are deprecated but active; unified `/sigmet` lacks a documented domestic classifier. AIRMETs remain unavailable (#29). Readable empty arrays/204 are valid, while failed sources never establish quiet weather; coverage and filtering stages are explicit (decisions 23 and 38).
+- **Advisory scope:** `/airsigmet` domestic SIGMETs, `/isigmet` international SIGMETs and `/cwa` Center Weather Advisories are independent products. SIGMET feeds are deprecated but active; unified `/sigmet` lacks a documented domestic classifier. AIRMETs are a separate tool (decision 41). Readable empty arrays/204 are valid, while failed sources never establish quiet weather; coverage and filtering stages are explicit (decisions 23 and 38).
 - **Source-native hazard vocabulary:** Domestic turbulence SIGMETs use `TURB`, while convective products use `CONVECTIVE`. Hazard matching stays upstream rather than comparing those record tokens with caller spellings. Domestic finite primary altitude bounds take precedence, with alternate bounds used only when the primary is unavailable; severity remains an uninterpreted domestic source value.
 - **Decoded cloud layers are capped upstream:** AWC decodes at most three layers per TAF period and four per METAR. A TAF period's leftover text surfaces in `not_decoded`, possibly on the period after the one it came from; a METAR's fifth layer is dropped with no marker, so `raw_metar` is the complete source (decision 32).
 - **An empty cloud array carries no sky condition on its own:** AWC encodes no layer for a group with no height, so a `CLR` report, a `VV///` obscuration, and a report that stated no sky condition all arrive as `clouds: []`. `sky_condition` separates them on both response surfaces, and an empty array beside a null reads as unreported rather than clear (decision 21). What stays unavailable is the sky above a station that reported none — no field recovers it, and neither response surface claims otherwise.
@@ -873,7 +883,7 @@ Coordinate lookup has one attempt and a three-second total budget. Missing or in
 - `ids=KSEA,KJFK` — comma-separated ICAO IDs for station-keyed endpoints
 - `bbox=minLat,minLon,maxLat,maxLon` — area selector on `metar`, `taf`, `pirep`, and `stationinfo`. METAR survey reduction to the latest observation per station happens after the draw.
 - `ids=@ST` — METAR and TAF state selector
-- `date=...` — UTC anchor for METAR, TAF and PIREP. Historical TAF also sends `time=issue`.
+- `date=...` — UTC anchor for METAR, TAF, PIREP and SIGMET/CWA products. Historical TAF also sends `time=issue`.
 - `hours=N` — METAR lookback ending at the anchor or the current time
 - `age=N` — lookback window ("Hours Back") for `pirep`; that endpoint has no `hours` parameter and silently ignores one
 - `distance=N` — legacy center-search distance for PIREPs, ignored with bbox. AWC's OpenAPI does not specify its unit or exact geometry; it does not implement this server's nautical-circle contract. Used only when coordinate resolution is unavailable, with an explicit warning

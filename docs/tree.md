@@ -1,6 +1,6 @@
 # aviation-weather-mcp-server - Directory Structure
 
-Generated on: 2026-11-14 06:18:36
+Generated on: 2026-12-10 09:27:59
 
 ```text
 aviation-weather-mcp-server/
@@ -159,6 +159,7 @@ aviation-weather-mcp-server/
 │   │       ├── definitions/
 │   │       │   ├── aviation-find-stations.tool.ts
 │   │       │   ├── aviation-get-advisories.tool.ts
+│   │       │   ├── aviation-get-airmets.tool.ts
 │   │       │   ├── aviation-get-metar.tool.ts
 │   │       │   ├── aviation-get-pireps.tool.ts
 │   │       │   └── aviation-get-taf.tool.ts
@@ -168,6 +169,7 @@ aviation-weather-mcp-server/
 │   ├── services/
 │   │   └── aviation-weather/
 │   │       ├── advisory-products.ts
+│   │       ├── airmet-products.ts
 │   │       ├── aviation-weather-service.ts
 │   │       ├── awc-limits.ts
 │   │       ├── bbox.ts
@@ -178,6 +180,8 @@ aviation-weather-mcp-server/
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
+│   ├── config/
+│   │   └── server-config.test.ts
 │   ├── fixtures/
 │   │   ├── airports.json
 │   │   └── stations.cache.json.gz
@@ -197,6 +201,7 @@ aviation-weather-mcp-server/
 │       ├── advisory-scaling.test.ts
 │       ├── aviation-find-stations.tool.test.ts
 │       ├── aviation-get-advisories.tool.test.ts
+│       ├── aviation-get-airmets.tool.test.ts
 │       ├── aviation-get-metar.tool.test.ts
 │       ├── aviation-get-pireps.tool.test.ts
 │       ├── aviation-get-taf.tool.test.ts

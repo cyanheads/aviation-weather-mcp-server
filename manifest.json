@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "aviation-weather-mcp-server",
   "version": "0.7.2",
-  "description": "METARs, TAFs, PIREPs, domestic/international SIGMETs and CWAs via NWS AWC. AIRMETs not served.",
+  "description": "NWS AWC METARs, TAFs, PIREPs, SIGMETs, CWAs, CONUS G-AIRMETs and Alaska AIRMETs.",
   "author": { "name": "cyanheads" },
   "repository": {
     "type": "git",

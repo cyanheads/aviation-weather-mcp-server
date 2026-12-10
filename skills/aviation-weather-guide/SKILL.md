@@ -4,16 +4,16 @@ description: Use aviation_* tools for regional weather surveys, airport comparis
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
 
-Use this guide to combine observations, forecasts, pilot reports, and active advisories. METAR, TAF and PIREP lookups accept a UTC `as_of` within the past 30 days. Include seconds and a trailing `Z`.
+Use this guide to combine observations, forecasts, pilot reports, and active advisories. METAR, TAF, PIREP and SIGMET/CWA lookups accept a UTC `as_of` within the past 30 days. Include seconds and a trailing `Z`.
 
 ## Identifiers
 
-When starting from an IATA or FAA code, discover stations geographically with aviation_find_stations and match the returned identifier fields to the requested airport. Carry its returned ICAO identifier into weather calls. Registry entries without an ICAO identifier are not interchangeable with airports accepted by those calls. Check the station's available products before treating a missing TAF as an unexpected failure.
+For a US IATA or FAA code, pass the code in `station_ids` to aviation_find_stations. An alias can belong to several stations. Match the location and use the selected station’s reported ICAO ID in weather calls. If its ICAO ID is null, use an area search or select a nearby station with a reported ICAO ID. For international aliases, use a bounding box to discover the registry ID. Check the station’s available products before interpreting a missing TAF.
 
 ## Gates
 
@@ -36,7 +36,7 @@ To continue a limited response, reuse its search arguments and set `offset` to `
 
 ### Past conditions
 
-Anchor METAR and PIREP lookbacks at the assessment time with `as_of`. A historical TAF lookup selects by issuance time. Check the returned issue time and forecast validity separately, since the forecast may have been issued by the anchor and begin later. Carry a retention rejection or an in-range data gap into the assessment.
+Anchor METAR and PIREP lookbacks at the assessment time with `as_of`. A historical TAF lookup selects by issuance time. Check the returned issue time and forecast validity separately, since the forecast may have been issued by the anchor and begin later. Carry a retention rejection or an in-range data gap into the assessment. Pass the same anchor to aviation_get_advisories for SIGMETs and CWAs in force at that instant. AWC can shorten the decoded validity when a newer bulletin replaces an earlier one.
 
 ### Airport comparison and route assessment
 
@@ -47,5 +47,7 @@ Read aviation_get_taf at the relevant flight time. Start with the prevailing con
 Named aviation_find_stations lookups supply source-published airport magnetic_declination when available, with east-positive signed degrees and exact source text. A null value is unknown; a supplementary lookup failure adds a notice without invalidating station identity. The source supplies no epoch, so do not describe this as a current geomagnetic model or apply an airport value to every PIREP report location.
 
 For route weather, use route coordinates already known to the task when choosing an area search. The server does not geocode named waypoints. PIREPs near departure and destination alone do not establish conditions between them; sparse or absent reports do not establish smooth or ice-free conditions.
+
+Check aviation_get_airmets for the same established route boxes. Select a CONUS forecast hour whose published valid time fits the flight. Alaska AIRMETs carry validity intervals. Freezing-level contours can be open or closed. The reported level applies along the contour, including when AWC encodes it as a polygon. A base reported as FZL is relative to the freezing level. An empty draw provides no coverage for Hawaii.
 
 The user-invoked aviation_preflight_brief prompt supplies its own call sequence and derives searches from the context supplied to it. Review that generated scope before using its output as a route assessment; direct-tool guidance above does not change what the prompt requests. Carry unassessed route segments and flight times into the final summary.
