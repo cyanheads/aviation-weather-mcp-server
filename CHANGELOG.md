@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-10 · ⚠️ Breaking
+
+Query CONUS G-AIRMETs, Alaska AIRMETs, and historical SIGMETs and Center Weather Advisories.
+
 ## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-11-13
 
 Retrieve historical aviation weather and page through regional weather draws.

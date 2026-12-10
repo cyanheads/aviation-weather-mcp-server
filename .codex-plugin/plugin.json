@@ -1,6 +1,6 @@
 {
   "name": "aviation-weather-mcp-server",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "METARs, TAFs, PIREPs, domestic/international SIGMETs, CWAs, CONUS G-AIRMETs and Alaska AIRMETs from NWS AWC. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",

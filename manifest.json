@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "aviation-weather-mcp-server",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "NWS AWC METARs, TAFs, PIREPs, SIGMETs, CWAs, CONUS G-AIRMETs and Alaska AIRMETs.",
   "author": { "name": "cyanheads" },
   "repository": {
