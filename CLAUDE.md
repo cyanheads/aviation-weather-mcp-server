@@ -2,9 +2,9 @@
 
 **Server:** `@cyanheads/aviation-weather-mcp-server`
 **Version:** 0.8.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -58,7 +58,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
     station_ids: z
       .array(z.string().regex(/^[A-Za-z0-9]{4}$/).describe('4-character ASCII ICAO station ID, case-insensitive.'))
       .min(1).max(10)
-      .describe('ICAO station IDs to query. 1–10 stations per call.'),
+      .describe('ICAO station IDs for a single batch of up to 10 stations.'),
     hours: z.number().int().min(1).max(720).default(1)
       .describe('METAR lookback window in hours (1–720).'),
   }),
@@ -131,7 +131,7 @@ const ServerConfigSchema = z.object({
     .describe('Base URL for the AWC Data API'),
   awcTimeoutMs: z.coerce.number().int().min(1000).max(60000).default(10000)
     .describe('Request timeout in milliseconds'),
-  awcClampLimits: z.stringbool().default(true).describe('Clamp oversized result limits'),
+  awcClampLimits: z.stringbool().default(true).describe('Clamp oversized result limits and named station batches'),
 });
 
 let _config: z.infer<typeof ServerConfigSchema> | undefined;
@@ -145,7 +145,7 @@ export function getServerConfig() {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths to env var names so validation errors name the variable. By default it preloads `./.env` and defers file read errors to framework startup. This server reads the file before parsing tool configuration and passes the loaded environment explicitly so schema emission also surfaces read failures. Calls at module scope surface configuration errors through the stack. Calls inside `createApp()` surface them through the startup banner.
+`parseEnvConfig` maps Zod schema paths to environment variable names and preloads `./.env` before a tool schema can cache its limits. Leave the environment argument unset so startup shares this read. Exported values take precedence. Missing files are optional. Other file errors surface at framework startup with the original cause.
 
 Use `z.stringbool()` for env booleans. It parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` case-insensitively. `z.coerce.boolean()` would treat `"false"` as true.
 
@@ -170,7 +170,7 @@ await createApp({
 
 Advisory normalization preserves source-native hazards and domestic numeric movement. `TS`/`CONVECTIVE` are upstream query aliases. Cancellation removal and altitude selection precede bbox counts; unknown CWA altitude bounds are retained with `altitude_unknown`, never called proven matches. `altitude_ft` rounds to an integer flight level; only SIGMET products use documented upstream `level`, while CWA uses inclusive local overlap. The preflight prompt forwards explicit cruise altitude, including zero, alongside its route bbox. International stationarity requires explicit unquoted `STNR` or decoded positive motion; sentinel/zero alone is unknown. See `docs/design.md` for the full count and output contracts.
 
-Historical METAR, TAF, PIREP and SIGMET/CWA anchors use `as_of` and a rolling 30-day check. TAF selects by issuance and retains the actual validity window. Advisory anchors select the products in force at that instant. CONUS G-AIRMET forecasts and current Alaska AIRMETs are a separate tool. METAR and TAF weather state selectors use AWC's `ids=@ST`. State registry membership remains a separate lookup. Apply result paging after filters and ordering, and preserve raw-draw cap disclosures. See decisions 30, 34 and 36 in `docs/design.md`.
+Historical METAR, TAF, PIREP, SIGMET/CWA and AIRMET anchors use `as_of` and a rolling 30-day check. TAF selects by issuance and retains the actual validity window. SIGMET, CWA and Alaska AIRMET queries select products in force at the anchor. CONUS G-AIRMETs select a forecast package and a separate forecast hour. METAR and TAF weather state selectors use AWC's `ids=@ST`. State registry membership remains a separate lookup. Apply result paging after filters and ordering, and preserve raw-draw cap disclosures. Use the shared station batch policy to keep deferred IDs separate from missing ones. See decisions 30, 34, 36, 41 and 42 in `docs/design.md`.
 
 Two more `createApp()` options shape how the server runs rather than how it presents itself:
 
@@ -268,6 +268,7 @@ src/
     tools/definitions/
       aviation-find-stations.tool.ts    # aviation_find_stations
       aviation-get-advisories.tool.ts   # aviation_get_advisories
+      aviation-get-airmets.tool.ts      # aviation_get_airmets
       aviation-get-metar.tool.ts        # aviation_get_metar
       aviation-get-pireps.tool.ts       # aviation_get_pireps
       aviation-get-taf.tool.ts          # aviation_get_taf
