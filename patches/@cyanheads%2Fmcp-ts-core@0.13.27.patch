@@ -1,0 +1,14 @@
+diff --git a/dist/linter/rules/format-parity-rules.js b/dist/linter/rules/format-parity-rules.js
+index dc8b9507f627eb674753513267470857892c39da..2f7134c70a1a03cdc613d33d1faa33d6a9b1d22c 100644
+--- a/dist/linter/rules/format-parity-rules.js
++++ b/dist/linter/rules/format-parity-rules.js
+@@ -38,7 +38,8 @@ import { zodDef } from '../../mcp-server/tools/utils/schemaShape.js';
+  * recurse forever. Anything past it is reported via `format-parity-depth-limit`
+  * rather than passed.
+  */
+-const MAX_WALK_DEPTH = 8;
++// AIRMET MultiPolygon coordinates reach depth ten through both product and geometry unions.
++const MAX_WALK_DEPTH = 10;
+ /** Zod 4 stores the type discriminator at `_zod.def.type`. */
+ function zodTypeOf(schema) {
+     return zodDef(schema)?.type ?? '';

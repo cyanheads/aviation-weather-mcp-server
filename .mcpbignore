@@ -6,6 +6,7 @@
 /docs/
 /src/
 /scripts/
+/patches/
 /changelog/
 /coverage/
 /.vitest/
@@ -30,4 +31,5 @@
 /wrangler.toml
 /biome.json
 /tsconfig*.json
+/.tsbuildinfo*
 /vitest.config.ts
