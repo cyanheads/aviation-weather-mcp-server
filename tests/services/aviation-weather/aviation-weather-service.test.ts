@@ -63,81 +63,79 @@ function queryParam(key: string, value: number | string): RegExp {
 const svc = new AviationWeatherService({} as AppConfig, {} as StorageService);
 
 describe('AWC historical retrieval', () => {
-  it('keeps range and retention reasons distinct from genuine no-data responses', async () => {
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-14T06:00:00Z'));
-    try {
-      initAviationWeatherService({} as AppConfig, {} as StorageService);
-      const request = (as_of: string) =>
-        runToolContract(aviationGetMetar, { station_ids: ['KDEN'], as_of });
-      for (const [date, reason] of [
-        ['2026-11-14T06:00:00.001Z', 'future_as_of'],
-        ['2026-10-15T05:59:59.999Z', 'outside_retention'],
-      ] as const) {
-        const result = await request(date);
-        expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
-        expect(result.content[0]).toMatchObject({ text: expect.stringContaining(reason) });
-      }
-      const malformed = await request('2026-02-29T05:30:37.123Z');
-      expect(malformed.structuredContent).toMatchObject({
-        error: { code: JsonRpcErrorCode.InvalidParams },
-      });
-      expect(fetchWithTimeout).not.toHaveBeenCalled();
+  beforeEach(() => {
+    vi.setSystemTime(new Date('2026-11-14T06:00:00Z'));
+  });
 
-      vi.mocked(fetchWithTimeout)
-        .mockRejectedValueOnce(
-          new McpError(JsonRpcErrorCode.InvalidParams, 'HTTP 400', {
-            status: 400,
-            body: JSON.stringify({
-              status: 'error',
-              error: 'Data is available for up to 30 days for date',
-            }),
-          }),
-        )
-        .mockResolvedValueOnce(new Response(null, { status: 204 }));
-      const boundary = '2026-10-15T06:00:00Z';
-      const rejected = await request(boundary);
-      expect(rejected.structuredContent).toMatchObject({
-        error: {
-          data: {
-            reason: 'outside_retention',
-            recovery: { hint: expect.stringContaining('30 days') },
-          },
-        },
-      });
-      const empty = await request(boundary);
-      expect(empty.structuredContent).toMatchObject({
-        error: { data: { reason: 'no_stations_found' } },
-      });
-      expect(empty.content[0]).toMatchObject({ text: expect.stringContaining(boundary) });
-    } finally {
-      clock.mockRestore();
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('keeps range and retention reasons distinct from genuine no-data responses', async () => {
+    initAviationWeatherService({} as AppConfig, {} as StorageService);
+    const request = (as_of: string) =>
+      runToolContract(aviationGetMetar, { station_ids: ['KDEN'], as_of });
+    for (const [date, reason] of [
+      ['2026-11-14T06:00:00.001Z', 'future_as_of'],
+      ['2026-10-15T05:59:59.999Z', 'outside_retention'],
+    ] as const) {
+      const result = await request(date);
+      expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
+      expect(result.content[0]).toMatchObject({ text: expect.stringContaining(reason) });
     }
+    const malformed = await request('2026-02-29T05:30:37.123Z');
+    expect(malformed.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams },
+    });
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+
+    vi.mocked(fetchWithTimeout)
+      .mockRejectedValueOnce(
+        new McpError(JsonRpcErrorCode.InvalidParams, 'HTTP 400', {
+          status: 400,
+          body: JSON.stringify({
+            status: 'error',
+            error: 'Data is available for up to 30 days for date',
+          }),
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const boundary = '2026-10-15T06:00:00Z';
+    const rejected = await request(boundary);
+    expect(rejected.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'outside_retention',
+          recovery: { hint: expect.stringContaining('30 days') },
+        },
+      },
+    });
+    const empty = await request(boundary);
+    expect(empty.structuredContent).toMatchObject({
+      error: { data: { reason: 'no_stations_found' } },
+    });
+    expect(empty.content[0]).toMatchObject({ text: expect.stringContaining(boundary) });
   });
 
   it('preserves the issuance and a validity start after the historical TAF anchor', async () => {
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-14T06:00:00Z'));
-    try {
-      initAviationWeatherService({} as AppConfig, {} as StorageService);
-      const as_of = '2026-11-12T05:30:37.123Z';
-      const issued_at = '2026-11-12T05:20:00.000Z';
-      const valid_from = '2026-11-12T06:00:00.000Z';
-      vi.mocked(fetchWithTimeout).mockResolvedValue(
-        jsonResponse([
-          {
-            ...rawTafKSEA,
-            issueTime: issued_at,
-            validTimeFrom: Date.parse(valid_from) / 1000,
-          },
-        ]),
-      );
-      const result = await runToolContract(aviationGetTaf, { station_ids: ['KSEA'], as_of });
-      expect(result.structuredContent).toMatchObject({ forecasts: [{ issued_at, valid_from }] });
-      expect(result.content[0]).toMatchObject({
-        text: expect.stringContaining(`**Issued:** ${issued_at} | **Valid:** ${valid_from}`),
-      });
-    } finally {
-      clock.mockRestore();
-    }
+    initAviationWeatherService({} as AppConfig, {} as StorageService);
+    const as_of = '2026-11-12T05:30:37.123Z';
+    const issued_at = '2026-11-12T05:20:00.000Z';
+    const valid_from = '2026-11-12T06:00:00.000Z';
+    vi.mocked(fetchWithTimeout).mockResolvedValue(
+      jsonResponse([
+        {
+          ...rawTafKSEA,
+          issueTime: issued_at,
+          validTimeFrom: Date.parse(valid_from) / 1000,
+        },
+      ]),
+    );
+    const result = await runToolContract(aviationGetTaf, { station_ids: ['KSEA'], as_of });
+    expect(result.structuredContent).toMatchObject({ forecasts: [{ issued_at, valid_from }] });
+    expect(result.content[0]).toMatchObject({
+      text: expect.stringContaining(`**Issued:** ${issued_at} | **Valid:** ${valid_from}`),
+    });
   });
 
   it.each([false, true])('adds the anchor to every radial PIREP draw (split=%s)', async (split) => {
