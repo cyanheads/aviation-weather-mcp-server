@@ -77,6 +77,7 @@ const textOf = (result: Awaited<ReturnType<typeof call>>) =>
   result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
 
 beforeEach(() => {
+  vi.useFakeTimers({ now: new Date('2026-12-11T00:00:00Z') });
   feeds = {
     gairmet: () => Response.json([conus]),
     airmet: () => Response.json(collection(alaska)),
@@ -88,6 +89,15 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it('keeps the current product URLs and omits the anchor on undated calls', async () => {
+  const result = await call();
+  expect(result.structuredContent).not.toHaveProperty('as_of');
+  expect(http.mock.calls.map(([url]) => new URL(String(url)).search)).toEqual([
+    '?format=json&fore=0',
+    '?format=geojson',
+  ]);
 });
 
 it('preserves source-specific times, symbolic altitudes and deep geometry on both surfaces', async () => {
@@ -130,15 +140,222 @@ it('preserves source-specific times, symbolic altitudes and deep geometry on bot
     ],
   });
   expect(textOf(result)).toContain('Lynn Canal and Glacier Bay');
-  const block = result.content[0];
-  if (!result.structuredContent || typeof result.structuredContent !== 'object') {
-    throw new Error('Expected structured AIRMET output');
+  const text = textOf(result);
+  for (const field of [
+    'forecast_hour 12 · partial false',
+    'airmet · `MT-OBSC`',
+    'region `JB`',
+    'base null · top 12000',
+    'valid_from 2026-12-10T05:03:00.000Z · valid_to 2026-12-10T17:00:00.000Z',
+    'MultiPolygon (lat,lon)',
+    'Polygon 1 ring 1: 55,-150 → 55,-149 → 56,-149 → 55,-150',
+    'Polygon 2 ring 1: 55,179 → 55,-179 → 57,-179 → 55,179',
+    'Polygon 2 ring 2: 55.5,179.5 → 55.5,-179.5 → 56,-179.5 → 55.5,179.5',
+    'gairmet · `ICE`',
+    'product `ZULU` · tag `8C` · forecast_hour 12',
+    'base `FZL` · top 17000',
+    'valid_at 2026-12-10T21:00:00.000Z',
+    'issued_at 2026-12-10T08:45:00.000Z · expires_at 2026-12-10T15:00:00.000Z',
+    'severity `MOD` · frequency null · status null · due_to null',
+    'freezing_level_base `SFC` · freezing_level_top 6000 · contour_level null',
+    'Polygon 1 ring 1: 41,-100 → 42,-101 → 43,-101 → 41,-100',
+    'gairmet (ok) · upstream_rows 1 · unreadable 0 · unlocated 0 · unknown_hazard 0 · upstream_capped false',
+    'airmet (ok) · upstream_rows 1 · unreadable 0 · unlocated 0 · unknown_hazard 0 · upstream_capped false',
+  ])
+    expect(text).toContain(field);
+  expect(result.structuredContent).toMatchObject({ total: 2, truncated: false });
+  expect(text.match(/\*\*total:\*\* 2/g)).toHaveLength(1);
+  expect(text.match(/\*\*truncated:\*\* false/g)).toHaveLength(1);
+});
+
+const as_of = '2026-12-10T10:00:00.123Z';
+const archiveError = () =>
+  Response.json(
+    { status: 'error', error: 'Archive data is available for up to 30 days for date' },
+    { status: 400 },
+  );
+
+it.each([0, 3, 6, 9, 12])(
+  'anchors both feeds, applying fore=%i only to CONUS',
+  async (forecast_hour) => {
+    const result = await call({ as_of, forecast_hour, hazard: 'ICING' });
+    expect(http.mock.calls.map(([url]) => new URL(String(url)).search)).toEqual([
+      `?format=json&fore=${forecast_hour}&hazard=ice&date=2026-12-10T10%3A00%3A00.123Z`,
+      '?format=geojson&hazard=ice&date=2026-12-10T10%3A00%3A00.123Z',
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      as_of,
+      forecast_hour,
+      airmets: [{ valid_at: conus.validTime, forecast_hour: 12 }],
+    });
+    expect(textOf(result)).toContain(`as_of ${as_of}`);
+  },
+);
+
+it.each(['gairmet', 'airmet'])(
+  'retains the other source when %s rejects the anchor',
+  async (source) => {
+    feeds[source] = archiveError;
+    const other = source === 'gairmet' ? 'airmet' : 'gairmet';
+    for (const total of [1, 0]) {
+      if (!total) feeds[other] = () => new Response(null, { status: 204 });
+      const result = await call({ as_of });
+      expect(result.structuredContent).toMatchObject({
+        as_of,
+        total,
+        partial: true,
+        coverage: expect.arrayContaining([
+          expect.objectContaining({
+            source,
+            status: 'failed',
+            message: expect.stringContaining('archive retention'),
+          }),
+          expect.objectContaining({ source: other, status: 'ok', upstream_rows: total }),
+        ]),
+      });
+      const text = textOf(result);
+      expect(text).toContain('partial true');
+      expect(text).toContain(`as_of ${as_of}`);
+      expect(text).toContain(
+        `${source} (failed) · upstream_rows null · unreadable null · unlocated null · unknown_hazard null · upstream_capped null`,
+      );
+      expect(text).toContain('archive retention');
+    }
+    const badRows = other === 'airmet' ? collection(null) : [null];
+    for (const unreadable of [Response.json(badRows), Response.json({}), archiveError()]) {
+      feeds[other] = () => unreadable;
+      const result = await call({ as_of });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'outside_retention', recovery: { hint: expect.any(String) } } },
+      });
+      expect(textOf(result)).toContain('outside_retention');
+    }
+  },
+);
+
+it('pages ordered archive matches after bbox filtering and repeats the anchor through the last page', async () => {
+  feeds.gairmet = () => Response.json(['C', 'B', 'A'].map((tag) => ({ ...conus, tag })));
+  const query = {
+    as_of,
+    forecast_hour: 12,
+    limit: 1,
+    bbox: { minLat: 40, maxLat: 42, minLon: -101, maxLon: -100 },
+  };
+  const first = await call(query);
+  expect(first.structuredContent).toMatchObject({
+    total: 3,
+    airmets: [{ tag: 'A' }],
+    nextOffset: 1,
+    truncated: true,
+    notice: expect.stringContaining(`as_of ${as_of} with offset: 1`),
+  });
+  expect(textOf(first)).toContain(`as_of ${as_of} with offset: 1`);
+  const last = await call({ ...query, offset: 2 });
+  expect(last.structuredContent).toMatchObject({
+    total: 3,
+    airmets: [{ tag: 'C' }],
+    truncated: false,
+  });
+  expect(textOf(last)).not.toContain('to continue');
+  const past = await call({ ...query, offset: 3 });
+  expect(past.structuredContent).toMatchObject({ as_of, total: 3, airmets: [], truncated: false });
+  expect(textOf(past)).toContain('offset is past');
+  expect(textOf(past)).toContain(`as_of ${as_of}`);
+});
+
+it('distinguishes expired archives, inapplicable feeds and non-retention HTTP failures', async () => {
+  feeds.gairmet = archiveError;
+  const filtered = await call({ as_of, hazard: 'FREEZING LEVEL' });
+  expect(filtered.structuredContent).toMatchObject({
+    error: { data: { reason: 'outside_retention' } },
+  });
+  expect(http).toHaveBeenCalledTimes(1);
+  const current = await call({ product: 'gairmet' });
+  expect(current.structuredContent).toMatchObject({
+    error: { data: { reason: 'airmet_sources_failed' } },
+  });
+  feeds.gairmet = () => new Response('Invalid query', { status: 400 });
+  const failure = await call({ as_of, product: 'gairmet' });
+  expect(failure.structuredContent).toMatchObject({
+    error: { data: { reason: 'airmet_sources_failed', coverage: [{ status: 'failed' }] } },
+  });
+  expect(textOf(failure)).toContain('Retry this product separately.');
+});
+
+it('enforces calendar validity and the inclusive rolling 30-day window before fan-out', async () => {
+  expect((await call({ as_of: '2026-11-31T00:00:00Z' })).isError).toBe(true);
+  for (const [anchor, reason] of [
+    ['2026-12-11T00:00:00.001Z', 'future_as_of'],
+    ['2026-11-10T23:59:59.999Z', 'outside_retention'],
+  ] as const) {
+    const result = await call({ as_of: anchor });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason, recovery: { hint: expect.stringContaining('UTC timestamp') } } },
+    });
+    expect(textOf(result)).toContain(reason);
   }
-  const structured: Record<string, unknown> = { ...result.structuredContent };
-  const { total, truncated, ...productData } = structured;
-  expect(block?.type === 'text' ? JSON.parse(block.text) : undefined).toEqual(productData);
-  expect(textOf(result)).toContain(`**total:** ${total}`);
-  expect(textOf(result)).toContain(`**truncated:** ${truncated}`);
+  expect(http).not.toHaveBeenCalled();
+  for (const anchor of ['2026-11-11T00:00:00Z', '2026-12-11T00:00:00Z']) {
+    expect((await call({ as_of: anchor })).structuredContent).toMatchObject({
+      as_of: anchor,
+      total: 2,
+    });
+  }
+});
+
+it('renders source punctuation, missing geometry and zeros literally', async () => {
+  const due_to = '`*ICE* [link](x) `` <b> &amp; #';
+  feeds.gairmet = () =>
+    Response.json([
+      {
+        ...conus,
+        forecastHour: 0,
+        coords: null,
+        base: 0,
+        level: 0,
+        status: ' NEW ',
+        frequency: 'OCNL',
+        due_to,
+      },
+    ]);
+  const result = await call({ product: 'gairmet' });
+  expect(result.structuredContent).toMatchObject({
+    partial: true,
+    airmets: [
+      { geometry: null, base: 0, contour_level: 0, status: ' NEW ', frequency: 'OCNL', due_to },
+    ],
+  });
+  const text = textOf(result);
+  expect(text).toContain('Geometry null');
+  expect(text).toContain('base 0');
+  expect(text).toContain('contour_level 0');
+  expect(text).toContain(
+    `frequency \`OCNL\` · status \`  NEW  \` · due_to \`\`\` ${due_to} \`\`\``,
+  );
+});
+
+it('separates multiline paths and keeps the Alaska interval on archive calls', async () => {
+  const geometry = {
+    type: 'MultiLineString',
+    coordinates: [western.slice(0, 2), ring.slice(0, 2)],
+  };
+  feeds.airmet = () => Response.json(collection({ ...alaska, geometry }));
+  const result = await call({ product: 'airmet', as_of });
+  expect(result.structuredContent).toMatchObject({
+    as_of,
+    forecast_hour: null,
+    airmets: [
+      {
+        geometry,
+        valid_from: alaska.properties.validTimeFrom,
+        valid_to: alaska.properties.validTimeTo,
+      },
+    ],
+  });
+  expect(textOf(result)).toContain('forecast_hour null');
+  expect(textOf(result)).toContain(
+    'MultiLineString (lat,lon)  \nLine 1: 55,-150 → 55,-149  \nLine 2: 55,179 → 55,-179',
+  );
 });
 
 it.each([0, 3, 6, 9, 12])('uses the documented CONUS forecast hour %i', async (forecast_hour) => {
@@ -187,6 +404,7 @@ it('keeps AWC’s unwrapped Adak-to-Attu longitudes and matches the opposite hem
     partial: false,
     coverage: [{ unlocated: 0 }],
   });
+  expect(textOf(result)).toContain('53.1,-178 → 54,-190.7 → 52,-176 → 53.1,-178');
 });
 
 it('matches mountain obscuration with the documented CONUS query and locally in Alaska', async () => {
@@ -223,6 +441,9 @@ it('preserves both freezing-level shapes and declares Alaska not applicable', as
     ],
     coverage: [{ status: 'ok' }, { status: 'not_applicable', upstream_rows: null }],
   });
+  expect(textOf(result)).toContain('LineString (lat,lon)  \nLine 1: 41,-100 → 42,-101');
+  expect(textOf(result)).toContain('airmet (not_applicable)');
+  expect(textOf(result)).toContain('No Alaska freezing-level product');
   expect(http).toHaveBeenCalledTimes(1);
 });
 
@@ -266,7 +487,6 @@ it('keeps readable coverage when an independent nonempty draw is unreadable', as
 });
 
 it('retries a transient failure through the same AWC fetch while keeping the healthy leg', async () => {
-  vi.useFakeTimers();
   let attempts = 0;
   feeds.gairmet = () =>
     ++attempts < 3
@@ -281,36 +501,39 @@ it('retries a transient failure through the same AWC fetch while keeping the hea
   expect(paths.filter((path) => path.endsWith('/airmet'))).toHaveLength(1);
 });
 
-it('propagates cancellation to both in-flight feeds', async () => {
-  const controller = new AbortController();
-  const aborted: string[] = [];
-  http.mockImplementationOnce(cancelOnSignal).mockImplementationOnce(cancelOnSignal);
-  function cancelOnSignal(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-    const signal = init?.signal;
-    if (!signal) throw new Error('Expected an AWC cancellation signal');
-    return new Promise((_resolve, reject) =>
-      signal.addEventListener(
-        'abort',
-        () => {
-          aborted.push(new URL(String(input)).pathname);
-          reject(signal.reason);
-        },
-        { once: true },
-      ),
+it.each([undefined, as_of])(
+  'propagates cancellation to both in-flight feeds at %s',
+  async (asOf) => {
+    const controller = new AbortController();
+    const aborted: string[] = [];
+    http.mockImplementationOnce(cancelOnSignal).mockImplementationOnce(cancelOnSignal);
+    function cancelOnSignal(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+      const signal = init?.signal;
+      if (!signal) throw new Error('Expected an AWC cancellation signal');
+      return new Promise((_resolve, reject) =>
+        signal.addEventListener(
+          'abort',
+          () => {
+            aborted.push(new URL(String(input)).pathname);
+            reject(signal.reason);
+          },
+          { once: true },
+        ),
+      );
+    }
+    const pending = getAviationWeatherService().fetchAirmets(
+      { product: 'all', asOf },
+      createMockContext({ signal: controller.signal }),
     );
-  }
-  const pending = getAviationWeatherService().fetchAirmets(
-    { product: 'all' },
-    createMockContext({ signal: controller.signal }),
-  );
-  await Promise.resolve();
-  controller.abort(new DOMException('Cancelled both AIRMET feeds', 'AbortError'));
-  await expect(pending).rejects.toMatchObject({
-    name: 'AbortError',
-    message: 'Cancelled both AIRMET feeds',
-  });
-  expect(aborted).toEqual(['/api/data/gairmet', '/api/data/airmet']);
-});
+    await Promise.resolve();
+    controller.abort(new DOMException('Cancelled both AIRMET feeds', 'AbortError'));
+    await expect(pending).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'Cancelled both AIRMET feeds',
+    });
+    expect(aborted).toEqual(['/api/data/gairmet', '/api/data/airmet']);
+  },
+);
 
 it('distinguishes HTTP 204, an empty FeatureCollection and malformed HTTP 200 []', async () => {
   feeds.airmet = () => new Response(null, { status: 204 });

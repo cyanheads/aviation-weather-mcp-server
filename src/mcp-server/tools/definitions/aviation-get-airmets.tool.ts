@@ -14,19 +14,49 @@ import {
 } from '@/services/aviation-weather/airmet-products.js';
 import { getAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
+import { HistoryAnchorSchema } from '@/services/aviation-weather/history-anchor.js';
 
-/** Retrieve current Alaska advisories and one CONUS forecast slice. */
+/** Keep source punctuation literal. CommonMark folds line breaks inside code spans. */
+function literal(value: string | number | null): string {
+  if (typeof value !== 'string') return String(value);
+  const text = /[\r\n\0\\]/.test(value) ? JSON.stringify(value) : value;
+  if (!text.includes('`') && text === text.trim()) return `\`${text}\``;
+  const width = text.match(/`+/g)?.reduce((max, run) => Math.max(max, run.length), 0) ?? 0;
+  const fence = '`'.repeat(width + 1);
+  return `${fence} ${text} ${fence}`;
+}
+
+function formatGeometry(geometry: z.infer<typeof AirmetSchema>['geometry']): string {
+  if (!geometry) return 'Geometry null';
+  const lines = [`${geometry.type} (lat,lon)`];
+  function part(label: string, positions: [number, number][]) {
+    lines.push(`${label}: ${positions.map(([lon, lat]) => `${lat},${lon}`).join(' → ')}`);
+  }
+  if (geometry.type === 'LineString' || geometry.type === 'MultiLineString') {
+    const paths = geometry.type === 'LineString' ? [geometry.coordinates] : geometry.coordinates;
+    for (const [index, path] of paths.entries()) part(`Line ${index + 1}`, path);
+  } else {
+    const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+    for (const [p, rings] of polygons.entries()) {
+      for (const [r, ring] of rings.entries()) part(`Polygon ${p + 1} ring ${r + 1}`, ring);
+    }
+  }
+  return lines.join('  \n');
+}
+
+/** Retrieve Alaska advisories and one CONUS forecast slice. */
 export const aviationGetAirmets = tool('aviation_get_airmets', {
   title: 'Get Aviation AIRMETs',
   description:
-    'Get CONUS graphical AIRMET forecast snapshots and current Alaska AIRMET advisories from the NWS Aviation Weather Center. Filter by product, hazard or ordered bbox, and select a CONUS forecast hour. Coverage is limited to the contiguous US and Alaska. Check per-source coverage and partial before interpreting an empty result; G-AIRMET snapshots apply to a single forecast time.',
+    'Get CONUS graphical AIRMET forecasts and Alaska AIRMET advisories from the NWS Aviation Weather Center. Omit as_of for current data or supply a UTC anchor within 30 days. The anchor selects a CONUS forecast package and Alaska validity intervals. The CONUS snapshot time depends on forecast_hour and can differ from as_of. Filter by product, hazard or ordered bbox. Check per-source coverage and partial before interpreting an empty result.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
+    as_of: HistoryAnchorSchema.optional(),
     product: z
       .enum(['all', 'gairmet', 'airmet'])
       .default('all')
       .describe(
-        'gairmet selects CONUS snapshots, airmet selects current Alaska advisories, and all fetches both independently.',
+        'gairmet selects CONUS snapshots, airmet selects Alaska advisories, and all fetches both independently.',
       ),
     forecast_hour: z
       .literal(forecastHours)
@@ -81,6 +111,10 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
       .describe('Maximum rows on this page. Omit to return all remaining matches.'),
   }),
   output: z.object({
+    as_of: z
+      .string()
+      .optional()
+      .describe('UTC reference time for the AWC archive selection. Absent for current results.'),
     airmets: z
       .array(AirmetSchema)
       .describe('Forecast snapshots and validity-window advisories on this page.'),
@@ -104,6 +138,21 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
     notice: z.string().optional().describe('Coverage, empty-result or continuation guidance.'),
   },
   errors: [
+    {
+      reason: 'future_as_of',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The historical reference time is in the future.',
+      recovery: 'Use a UTC timestamp at or before the current time.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'outside_retention',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The anchor is older than 30 days or AWC rejected it under archive retention and no applicable source was readable.',
+      recovery:
+        'Use a UTC timestamp within the past 30 days and choose a more recent time if AWC rejects the anchor.',
+      thrownBy: 'service',
+    },
     {
       reason: 'invalid_bbox',
       code: JsonRpcErrorCode.ValidationError,
@@ -130,7 +179,7 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
     },
   ],
   async handler(input, ctx) {
-    const { product, hazard, forecast_hour, bbox, offset, limit } = input;
+    const { product, hazard, forecast_hour, bbox, offset, limit, as_of } = input;
     if (bbox && !isBboxOrdered(bbox)) throw ctx.fail('invalid_bbox');
     if (product === 'airmet' && forecast_hour !== undefined)
       throw ctx.fail('forecast_hour_not_applicable');
@@ -138,6 +187,7 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
     const { rows, coverage, forecastHour } = await getAviationWeatherService().fetchAirmets(
       {
         product,
+        asOf: as_of,
         hazard,
         forecastHour: forecast_hour,
         bbox,
@@ -170,7 +220,11 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
     const page = pageResults(ordered, offset, limit);
     const notices: string[] = [];
     if (page.nextOffset !== undefined) {
-      notices.push(continuationNotice(page.nextOffset));
+      notices.push(
+        as_of === undefined
+          ? continuationNotice(page.nextOffset)
+          : `Repeat the same filters and as_of ${as_of} with offset: ${page.nextOffset} to continue. Each page re-queries AWC for that anchor. Paging cannot recover rows withheld by AWC.`,
+      );
     }
     if (coverage.some((source) => source.upstream_capped === true)) {
       notices.push(
@@ -192,6 +246,42 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
       ...(page.nextOffset === undefined ? {} : { nextOffset: page.nextOffset }),
       ...(notices.length ? { notice: notices.join(' ') } : {}),
     });
-    return { airmets: page.rows, coverage, forecast_hour: forecastHour ?? null, partial };
+    return {
+      ...(as_of === undefined ? {} : { as_of }),
+      airmets: page.rows,
+      coverage,
+      forecast_hour: forecastHour ?? null,
+      partial,
+    };
+  },
+  format: ({ airmets, forecast_hour, partial, as_of, coverage }) => {
+    const sections = [
+      `**${airmets.length} AIRMETs** · forecast_hour ${forecast_hour} · partial ${partial}${as_of === undefined ? '' : ` · as_of ${as_of}`}`,
+    ];
+    for (const c of coverage) {
+      sections.push(
+        `${c.source} (${c.status}) · upstream_rows ${c.upstream_rows} · unreadable ${c.unreadable} · unlocated ${c.unlocated} · unknown_hazard ${c.unknown_hazard} · upstream_capped ${c.upstream_capped}${c.message ? ` · ${literal(c.message)}` : ''}`,
+      );
+    }
+    for (const row of airmets) {
+      const lines = [
+        `**${row.source} · ${literal(row.hazard)}** · base ${literal(row.base)} · top ${literal(row.top)} (ft or source reference)`,
+      ];
+      if (row.source === 'gairmet') {
+        lines.push(
+          `product ${literal(row.product)} · tag ${literal(row.tag)} · forecast_hour ${row.forecast_hour}`,
+          `valid_at ${row.valid_at} · issued_at ${row.issued_at} · expires_at ${row.expires_at}`,
+          `severity ${literal(row.severity)} · frequency ${literal(row.frequency)} · status ${literal(row.status)} · due_to ${literal(row.due_to)}`,
+          `freezing_level_base ${literal(row.freezing_level_base)} · freezing_level_top ${literal(row.freezing_level_top)} · contour_level ${literal(row.contour_level)}`,
+        );
+      } else {
+        lines.push(
+          `region ${literal(row.region)} · zone ${literal(row.zone)} · valid_from ${row.valid_from} · valid_to ${row.valid_to}`,
+        );
+      }
+      lines.push(formatGeometry(row.geometry));
+      sections.push(lines.join('  \n'));
+    }
+    return [{ type: 'text', text: sections.join('\n\n') }];
   },
 });

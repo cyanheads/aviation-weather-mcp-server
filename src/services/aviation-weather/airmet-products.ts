@@ -4,8 +4,10 @@
  */
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
+import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { isUpstreamCapped } from './awc-limits.js';
 import { type GeographicBbox, intersectsGeometryEnvelope } from './bbox.js';
+import { historyQuery } from './history-anchor.js';
 
 /** Tool hazard selectors, normalized across the two feeds. */
 export const airmetHazards = [
@@ -36,6 +38,7 @@ const selector: Record<Hazard, { gairmet?: string; alaska?: string; native: stri
 
 /** The caller has already checked applicability and bbox ordering. */
 export interface AirmetParams {
+  asOf?: string | undefined;
   bbox?: GeographicBbox | undefined;
   forecastHour?: ForecastHour | undefined;
   hazard?: Hazard | undefined;
@@ -363,6 +366,7 @@ export async function fetchAirmetProducts(
   fetchJson: (url: string, context: Context) => Promise<unknown>,
   ctx: Context,
 ): Promise<{ rows: Row[]; coverage: Coverage[]; forecastHour: ForecastHour | undefined }> {
+  const date = historyQuery(params.asOf);
   const sources = params.product === 'all' ? airmetSources : [params.product];
   const filters = params.hazard === undefined ? undefined : selector[params.hazard];
   const forecastHour = params.product !== 'airmet' ? (params.forecastHour ?? 0) : undefined;
@@ -383,7 +387,7 @@ export async function fetchAirmetProducts(
       if (source === 'gairmet') search.set('fore', String(forecastHour));
       const token = source === 'gairmet' ? filters?.gairmet : filters?.alaska;
       if (token) search.set('hazard', token);
-      const raw = await fetchJson(`${baseUrl}/${source}?${search}`, context);
+      const raw = await fetchJson(`${baseUrl}/${source}?${search}${date}`, context);
       const draw =
         raw === airmetNoContent
           ? []
@@ -431,9 +435,23 @@ export async function fetchAirmetProducts(
   );
   ctx.signal.throwIfAborted();
   const rows: Row[] = [];
+  let retentionError: McpError | undefined;
   const coverage = sources.map((source, index) => {
     const outcome = outcomes[index];
     if (outcome?.status !== 'fulfilled') {
+      const error: unknown = outcome?.reason;
+      if (
+        params.asOf !== undefined &&
+        error instanceof McpError &&
+        error.data?.reason === 'outside_retention'
+      ) {
+        retentionError ??= error;
+        return unavailable(
+          source,
+          'failed',
+          'AWC rejected the anchor under its archive retention limit. Choose a more recent as_of.',
+        );
+      }
       return unavailable(
         source,
         'failed',
@@ -443,5 +461,6 @@ export async function fetchAirmetProducts(
     rows.push(...outcome.value.rows);
     return outcome.value.coverage;
   });
+  if (retentionError && !coverage.some(({ status }) => status === 'ok')) throw retentionError;
   return { rows, coverage, forecastHour };
 }
