@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.8.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/aviation-weather-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/aviation-weather-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/aviation-weather-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.8.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/aviation-weather-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/aviation-weather-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/aviation-weather-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -40,7 +40,7 @@ Aviation weather from the NWS Aviation Weather Center. Look up stations, retriev
 | `aviation_get_taf` | Get current or historically issued forecasts for named airports, a bounding box, or a US state. Returns decoded forecast periods and the raw TAF. |
 | `aviation_get_pireps` | Get current or historical pilot reports near an airport or within a bounding box. Returns decoded conditions aloft, aircraft type, and the raw report. |
 | `aviation_get_advisories` | Get current or historical domestic/international SIGMETs and Center Weather Advisories. Returns source coverage, hazard, severity, altitude, validity, movement, multipart geometry and original bulletins; omitted facts stay null. |
-| `aviation_get_airmets` | Retrieve CONUS G-AIRMET forecast slices and current Alaska AIRMETs with source coverage, altitude references and geometry. |
+| `aviation_get_airmets` | Retrieve current or historical CONUS G-AIRMET forecast slices and Alaska AIRMETs with source coverage, altitude references and geometry. |
 
 ### Prompts
 
@@ -58,18 +58,20 @@ Aviation weather from the NWS Aviation Weather Center. Look up stations, retriev
 
 ## Capability reference
 
-METARs, TAFs, PIREPs and SIGMET/CWA advisories accept an optional UTC `as_of` timestamp within the past 30 days. Use `YYYY-MM-DDTHH:mm:ssZ` or `YYYY-MM-DDTHH:mm:ss.sssZ`. Omit the anchor for a current lookup.
+METARs, TAFs, PIREPs, SIGMET/CWA advisories and AIRMETs accept an optional UTC `as_of` timestamp within the past 30 days. Use `YYYY-MM-DDTHH:mm:ssZ` or `YYYY-MM-DDTHH:mm:ss.sssZ`. Omit the anchor for a current lookup.
+
+For named lookups, submit up to 100 `station_ids`. The finder processes the first 20 distinct IDs, METAR the first 10 and TAF the first 4. A deferred ID appears in `unprocessed` and sets `partial` to `true`. Resubmit those IDs with the same weather filters. `missing` covers queried IDs only. Set `AWC_CLAMP_LIMITS=false` to reject oversized batches at the processing limits.
 
 Area METAR and TAF surveys, PIREPs, area station searches, SIGMET/CWA advisories and AIRMETs accept a zero-based `offset` and optional `limit`. Repeat the same query with the returned `nextOffset` to continue. Each call uses the currently available draw, which may change between pages. Paging cannot recover rows AWC withheld. Omitting `limit` returns every remaining match. Explicit limits above 400 are clamped with a notice on METAR and TAF surveys, PIREPs and area station searches. Set `AWC_CLAMP_LIMITS=false` to reject them.
 
 ### `aviation_find_stations` <sub>tool</sub>
 
-- Request up to 20 identifiers. Exact registry IDs take precedence. For a three-character code without an exact match, the finder looks up published IATA and FAA aliases in the US snapshot. A shared code can return several stations.
+- Each call processes up to 20 distinct identifiers. Exact registry IDs take precedence. For a three-character code without an exact match, the finder looks up published IATA and FAA aliases in the US snapshot. A shared code can return several stations.
 - Discover stations within a geographic bounding box, or list stations for one of the 50 US states or DC via two-letter USPS code
 - Returns `data_types` (METAR, TAF, etc.) so agents can confirm what's available before querying
 - A `bbox` search reports when the draw reaches AWC's 400-row cap. Station pages order by ICAO identifier with identifier-less sites last. Named lookups reject `offset` and `limit`.
 - Named results distinguish exact IDs, alias matches and unresolved codes. An unavailable alias lookup leaves coverage unknown. Read `alias_matches` on each matched station and `unchecked_aliases` on partial results. When the snapshot is unavailable and no exact station resolved, the tool reports `alias_lookup_unavailable`.
-- Comma-separated entries are split and each token trimmed once; the expanded list must contain 1–20 identifiers, with no empty tokens
+- The finder splits comma-separated entries and trims each token. The same input maximum applies before and after expansion. Empty tokens are invalid.
 - State searches select US registry membership from a complete station snapshot refreshed on demand after 24 hours, including offshore and eastern-longitude Alaska records. Expired snapshots are never served after a failed refresh; retry or use `bbox`/`station_ids`. Geographic searches retain the stationinfo endpoint and its row cap
 - Named lookups also return nullable `magnetic_declination`: signed degrees (east positive) and exact source text from one supplementary airport batch. Unrecognized syntax keeps the text with unknown degrees. Missing airport data and area searches return null; a failed supplementary request adds a notice while preserving station results. This is published variation without an epoch, not a current geomagnetic model or a correction for every PIREP location
 
@@ -77,7 +79,7 @@ Area METAR and TAF surveys, PIREPs, area station searches, SIGMET/CWA advisories
 
 ### `aviation_get_metar` <sub>tool</sub>
 
-- Choose one of `station_ids` (1–10 ICAO IDs), `bbox`, or `state` (a two-letter US state or DC code). Surveys report the latest drawn observation per station, ordered by station ID. Named lookups return every observation drawn and reject survey filters and paging.
+- Choose one of `station_ids` (up to 10 distinct ICAO IDs processed per call), `bbox`, or `state` (a two-letter US state or DC code). Surveys report the latest drawn observation per station, ordered by station ID. Named lookups return every observation drawn and reject survey filters and paging.
 - `hours` is a 1–720 hour lookback ending at `as_of` or the current time. It defaults to one hour. An empty named lookup reports its window. A station may be absent from the registry, lack METAR service, or have no report within that window.
 - `flight_category` (for example, `["IFR", "LIFR"]`) filters a survey by each station's latest observation before paging. Unrated observations never match. An empty filtered survey reports the count it examined.
 - Either mode can reach the upstream 400-row cap. Shorten the lookback or use successive earlier anchors to recover separate time windows. For bbox surveys, smaller boxes can recover geographic omissions. Treat missing named stations as unresolved when the draw is capped.
@@ -90,7 +92,7 @@ Area METAR and TAF surveys, PIREPs, area station searches, SIGMET/CWA advisories
 
 ### `aviation_get_taf` <sub>tool</sub>
 
-- Choose one of `station_ids` (1–4 ICAO IDs), `bbox`, or `state` (a two-letter US state or DC code). Search a nearby bbox if a named airport has no forecast. Named lookups reject paging.
+- Choose one of `station_ids` (up to 4 distinct ICAO IDs processed per call), `bbox`, or `state` (a two-letter US state or DC code). Search a nearby bbox if a named airport has no forecast. Named lookups reject paging.
 - METAR and TAF state surveys use AWC's weather selector. Use `aviation_find_stations` for state registry membership.
 - An anchored lookup requests AWC's selection by issuance time. The selected forecast can start after the anchor. Check `valid_from` and `valid_to` before interpreting its periods.
 - Structured periods preserve change groups and probabilities. `transition_end` is when a BECMG transition is expected to finish. Decoded fields include altimeter pressure in hPa, separately timed temperature extrema, and icing/turbulence layers with their source intensity codes and available altitude bounds. An unreported intensity is `null`, including when AWC decodes a layer but omits its intensity.
@@ -126,7 +128,7 @@ Area METAR and TAF surveys, PIREPs, area station searches, SIGMET/CWA advisories
 - `altitude_ft` optionally selects a cruise altitude in nonnegative finite feet MSL. It rounds to the nearest 100 ft (half steps upward) and echoes `altitude_selection`: requested feet, effective integer flight level, and ±3,000 ft band with lower edge clamped to zero. SIGMET products use AWC's documented `level`; CWA uses inclusive interval overlap locally. Either unknown CWA bound retains the row conservatively. Per-source `altitude_filter` identifies `upstream` or `client`; `altitude_unknown` counts retained unknown bounds before bbox, describing only returned upstream data, not proven altitude matches. Both are null without an altitude filter or available coverage
 - CWA cancellation notices are excluded before active counts; `coverage[].cancelled` discloses their number (zero on readable feeds with none, null when unavailable). Cancellation and unknown altitude alone do not make coverage partial
 - `bbox` uses each intact geometry part's bounding envelope, including date-line crossings, rather than exact polygon intersection. Finite extended source longitudes wrap into [-180,180]; canonical coordinates remain unchanged. Input remains ordered (`minLat <= maxLat`, `minLon <= maxLon`). With bbox, `drawn` counts rows after cancellation removal and product/hazard/altitude selection, `matched` counts geographic matches, `returned` counts rows after any limit, and `unlocated` separately counts rows without decoded geometry
-- Pages order by source, issuer, series, validity and bulletin text. `total`, `returned` and `truncated` describe paging over the available matches. Advisory limits have no automatic 400-row clamp.
+- Pages order by source, issuer, series, validity and bulletin text. With explicit paging, `truncated` is true only when `nextOffset` points to another page. Compare `returned` with `total` to see whether this page contains all matches. Advisory limits have no automatic 400-row clamp.
 - Missing issuer, series, hazard, validity and raw text stay null. `geometry.parts` preserves separate rings/lines and source-native `kind` (including null); compatibility `polygon` is null for multipart, line or missing geometry. Domestic numeric severity/movement stay source-native; finite primary altitude bounds precede alternate bounds. International movement preserves `direction_text` (including `-`) and decoded knots on one line; nullable `stationary` is true only for explicit unquoted standalone `STNR`, false for a non-sentinel direction with positive speed, otherwise null. International `tendency` and CWA `issued_by_name` retain source tokens/names or null. CWA severity/movement remain null, and altitudes are never inferred from bulletin text
 - Original bulletins render in safe code fences preserving blank lines and embedded backticks. An empty result names readable sources and filtering stage; unavailable sources never establish fair weather
 - Use `as_of` to retrieve the SIGMETs and CWAs AWC selected for a past instant. Decoded validity can reflect a replacement issued before the original bulletin expired.
@@ -134,8 +136,9 @@ Area METAR and TAF surveys, PIREPs, area station searches, SIGMET/CWA advisories
 ### `aviation_get_airmets` <sub>tool</sub>
 
 - `product` selects `gairmet` (CONUS), `airmet` (Alaska), or `all`. Hawaii text AIRMETs are outside these feeds.
-- Choose `forecast_hour` 0, 3, 6, 9 or 12 for a CONUS forecast slice. Alaska records have their own validity intervals. Inspect coverage before interpreting an empty result.
+- `as_of` selects the historical forecast package for CONUS and the Alaska advisories in effect at that time. Choose `forecast_hour` 0 (default), 3, 6, 9 or 12 for CONUS. Check `valid_at` for the snapshot time, which can differ from `as_of`. Omit `forecast_hour` for Alaska-only calls and read the validity intervals. Check `coverage` before interpreting an empty result.
 - Use `hazard` or `bbox` to narrow the draw. Geometry may be a line or an area. Freezing-level and surface references retain their source meaning.
+- Text lists vertices as `lat,lon` by line or ring. Structured geometry uses GeoJSON `[lon, lat]` order.
 
 ---
 
@@ -167,7 +170,7 @@ Agent-friendly output:
 
 - Discriminated output — flight category (`VFR`/`MVFR`/`IFR`/`LIFR`) as a typed string field, so agents branch on it without parsing ceiling and visibility
 - Structured error contracts — typed `reason` fields with `recovery` hints (e.g., "Verify ICAO IDs with `aviation_find_stations`")
-- Partial-result reconciliation — batch tools report `requested` / `returned` / `missing` / `partial` fields, so a short batch is never mistaken for full coverage
+- Partial-result reconciliation — batch tools report `requested` / `returned` / `missing` / `unprocessed` / `partial` fields, so a short batch is never mistaken for full coverage
 - Workflow sequencing — the `aviation_preflight_brief` prompt encodes the correct METAR → TAF → PIREPs → advisories sequence, chunks each step to the tool's station limit, and names the assessments it could not make
 
 ---
@@ -292,7 +295,7 @@ cp .env.example .env
 |:---------|:------------|:--------|
 | `AWC_BASE_URL` | Base URL for the NWS AWC Data API. | `https://aviationweather.gov/api/data` |
 | `AWC_TIMEOUT_MS` | Per-request timeout in milliseconds (1000–60000). | `10000` |
-| `AWC_CLAMP_LIMITS` | Clamp explicit result limits above 400. Set to `false` to enforce 400 in the input schema. | `true` |
+| `AWC_CLAMP_LIMITS` | Clamp supported row limits at 400 and defer excess named stations. Set to `false` to enforce 400 rows and the 20/10/4 station limits at validation. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | Port for HTTP server. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session handling: `auto` (resolves to `stateful`), `stateful`, or `stateless`. The server declares `stateless` in code — no tool here needs a multi-round-trip input — and the shipped `.env.example` and Docker image pin the same value. Setting this overrides the declaration. | `stateless` |

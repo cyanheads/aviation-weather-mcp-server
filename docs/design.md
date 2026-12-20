@@ -6,12 +6,12 @@
 
 | Name | Description | Key Inputs | Annotations |
 |:-----|:------------|:-----------|:------------|
-| `aviation_get_metar` | Current or historical observations. Surveys retain the latest observation per drawn station. | `station_ids` (1–10), `bbox`, or `state`. Optional `as_of` and `hours`. Surveys also accept `flight_category`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
-| `aviation_get_taf` | Current or historically issued forecasts with decoded periods and the raw bulletin. | `station_ids` (1–4), `bbox`, or `state`. Optional `as_of`. Surveys also accept `offset` and `limit`. | `readOnlyHint: true, idempotentHint: true` |
+| `aviation_get_metar` | Current or historical observations. Surveys retain the latest observation per drawn station. | `station_ids` (10 processed per call), `bbox`, or `state`. Optional `as_of` and `hours`. Surveys also accept `flight_category`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
+| `aviation_get_taf` | Current or historically issued forecasts with decoded periods and the raw bulletin. | `station_ids` (4 processed per call), `bbox`, or `state`. Optional `as_of`. Surveys also accept `offset` and `limit`. | `readOnlyHint: true, idempotentHint: true` |
 | `aviation_get_pireps` | Current or historical pilot reports near an airport or within a bounding box. | `station_id` with optional `distance_nm`, or `bbox`. Optional `as_of`, `hours`, `altitude_min_ft`, `altitude_max_ft`, `min_intensity`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
 | `aviation_get_advisories` | Domestic/international SIGMETs and CWAs with independent coverage, decoded fields, geometry and original bulletins. | Optional `as_of`, `advisory_type`, `hazard`, `bbox`, `altitude_ft`, `offset`, and `limit`. | `readOnlyHint: true, idempotentHint: true` |
-| `aviation_get_airmets` | CONUS G-AIRMET forecast slices and current Alaska AIRMETs with source-specific timing and geometry. | Optional `product`, `forecast_hour`, `hazard`, `bbox`, `offset`, `limit`. | `readOnlyHint: true, idempotentHint: true` |
-| `aviation_find_stations` | Resolve a registry identifier or discover stations by location. | `station_ids`, `bbox`, or `state`. Area modes accept `offset` and `limit`. | `readOnlyHint: true, idempotentHint: true, openWorldHint: false` |
+| `aviation_get_airmets` | CONUS G-AIRMET forecast slices and Alaska AIRMETs with source-specific timing and geometry. | Optional `as_of`, `product`, `forecast_hour`, `hazard`, `bbox`, `offset`, `limit`. | `readOnlyHint: true, idempotentHint: true` |
+| `aviation_find_stations` | Resolve a registry identifier or discover stations by location. | `station_ids`, `bbox`, or `state`. Area modes accept `offset` and `limit`. | `readOnlyHint: true, idempotentHint: true, openWorldHint: true` |
 
 ### Resources
 
@@ -66,7 +66,7 @@ Single service, single upstream. The service handles HTTP fetch with timeout, re
 |:--------|:---------|:------------|
 | `AWC_BASE_URL` | No | Override for base URL (default: `https://aviationweather.gov/api/data`). Useful for testing against a mock or staging instance. |
 | `AWC_TIMEOUT_MS` | No | Request timeout in milliseconds (default: `10000`). |
-| `AWC_CLAMP_LIMITS` | No | Clamp explicit limits above 400 where the response has a served maximum (default: `true`). |
+| `AWC_CLAMP_LIMITS` | No | Clamp explicit limits above 400 where supported and defer excess station IDs (default: `true`). |
 
 No API key required. Config schema is minimal.
 
@@ -97,7 +97,7 @@ Each step is independently testable.
 | International SIGMET | list active, narrowed upstream by hazard and client-side by bbox | `GET /isigmet?format=json&hazard=` |
 | CWA | list active, narrowed upstream by hazard and client-side by bbox | `GET /cwa?format=json&hazard=` |
 | G-AIRMET | CONUS forecast slice | `GET /gairmet?format=json&fore=` |
-| Alaska AIRMET | Current hazard areas and validity intervals | `GET /airmet?format=geojson` |
+| Alaska AIRMET | Current or historical hazard areas and validity intervals | `GET /airmet?format=geojson` |
 
 ---
 
@@ -111,7 +111,7 @@ Each step is independently testable.
 
 **Input schema:**
 ```
-station_ids: z.array(z.string().regex(/^[A-Za-z0-9]{4}$/).describe('ICAO station ID')).min(1).max(10).optional()   // ASCII letters or digits, normalized to uppercase in the handler (decision 31)
+station_ids?: string[]   // 1–100 four-character ASCII ICAO IDs, 10 processed per call (decision 42)
 bbox: z.object({ minLat, minLon, maxLat, maxLon }).optional()   // area survey — the latest observation per station in the box (decision 34)
 state?: string   // US state or DC
 as_of?: string
@@ -129,7 +129,7 @@ station_id: string           // icaoId
 name: string                 // human-readable station name
 lat / lon: number
 elevation_ft: number
-flight_category: 'VFR' | 'MVFR' | 'IFR' | 'LIFR'  // fltCat — the headline
+flight_category: 'VFR' | 'MVFR' | 'IFR' | 'LIFR' | 'unknown'  // unknown when AWC omits fltCat
 metar_type: 'METAR' | 'SPECI'   // metarType — SPECI = special observation triggered by significant weather change
 observed_at: string          // ISO 8601 from obsTime (unix → date)
 wind: { direction_deg: number | null, speed_kt: number | null, gust_kt: number | null }
@@ -157,7 +157,7 @@ An empty `clouds` array and `sky_condition` are read together: the array empties
 
 **Error contract:**
 ```
-{ reason: 'no_stations_found', code: NotFound, when: 'No station returned data — none of the requested IDs, or none inside the box', recovery: mode-agnostic in the contract; the throw site sends a hint branched on the mode that drew nothing — see decision 34 }
+{ reason: 'no_stations_found', code: NotFound, when: 'No queried station or station in the bbox or state survey returned METAR data.', recovery: mode-agnostic in the contract; the throw site sends a hint branched on the mode that drew nothing — see decision 34 }
 { reason: 'missing_location', code: ValidationError, when: 'No location selector provided', recovery: 'Provide station_ids, bbox, or state.' }
 { reason: 'conflicting_location', code: ValidationError, when: 'Multiple location selectors provided', recovery: 'Choose one location selector.' }
 { reason: 'invalid_bbox', code: ValidationError, when: 'The bounding box is inverted', recovery: 'Ensure minLat <= maxLat and minLon <= maxLon.' }
@@ -171,8 +171,9 @@ Location guards precede named-mode conflicts for paging or category selection. A
 ```
 requested:    string[]        // station_ids mode — station IDs as requested
 returned:     string[]        // station_ids mode — distinct station IDs present in the result, counted per station not per row
-partial:      boolean         // station_ids mode — true when a requested station returned nothing
-missing:      string[]        // station_ids mode — only when non-empty
+partial:      boolean         // station_ids mode — requested stations missing or deferred
+missing:      string[]        // queried stations without data, when nonempty
+unprocessed:  string[]        // distinct deferred IDs, when nonempty
 truncated:    boolean         // area modes, and capped named draws
 shown:        number          // stations returned after selection and paging
 surveyed:     number          // area calls with flight_category, before that filter
@@ -190,7 +191,7 @@ Wide windows can reach the upstream cap in every mode. Named lookups return all 
 
 **Input schema:**
 ```
-station_ids?: string[]   // 1–4 ICAO IDs, normalized to uppercase
+station_ids?: string[]   // 1–100 ICAO IDs, normalized to uppercase, 4 processed per call (decision 42)
 bbox?: { minLat, minLon, maxLat, maxLon }
 state?: string           // US state or DC
 as_of?: string           // requests issuance-time selection
@@ -247,11 +248,12 @@ Exactly one location selector is required. Historical TAF requests pair `date` w
 
 **Named enrichment** (decision 17):
 ```
-requested: string[]           // always — station IDs as requested
-returned:  string[]           // always — distinct station IDs present in the result
-partial:   boolean            // always — true when a requested station returned nothing
-missing:   string[]           // only when non-empty
-notice:    string             // only on a partial result — recovery guidance
+requested: string[]           // named lookups only, including deferred IDs
+returned:  string[]           // named lookups only, distinct stations present in the result
+partial:   boolean            // named lookups only, requested stations missing or deferred
+missing:   string[]           // queried stations without data, when nonempty
+unprocessed: string[]         // distinct deferred IDs, when nonempty
+notice:    string             // applicable recovery, coverage or page guidance
 ```
 
 Surveys report the upstream cap separately from paging. Unpaged products retain source order. Paged products order by station ID, descending issue time, then raw bulletin text. `nextOffset` is available only while selected products remain.
@@ -388,7 +390,7 @@ altitude_selection?: { requested_ft, level, band_low_ft, band_high_ft } // round
 partial: boolean // failed source or skipped unreadable rows
 drawn / matched / returned / unlocated: number // bbox only; returned also present with explicit paging
 total: number // explicit paging only, matches before offset and limit
-truncated: boolean // explicit paging only, true if paging omitted matches
+truncated: boolean // explicit paging only, true exactly when nextOffset is present
 nextOffset?: number // only when more matches remain in the available draw
 notice?: string // readable coverage, empty/filter stage, partial coverage and limit recovery
 ```
@@ -407,7 +409,7 @@ International `tendency` preserves `chng` as an open nullable token; CWA `issued
 
 **Input schema:**
 ```
-station_ids: z.array(z.string().regex(/\S/)).min(1).max(20).optional()   // comma-split and token-trimmed handler-side, 1–20 expanded tokens; empty tokens rejected; registry IDs retain their broader grammar
+station_ids?: string[]   // 1–100 entries and up to 100 trimmed comma-separated tokens. Process 20 distinct IDs (decision 42).
 bbox: z.object({ minLat, minLon, maxLat, maxLon }).optional().describe('Return all stations in bounding box.')
 state: z.string().length(2).optional().describe('Two-letter USPS code for one of the 50 US states or DC (e.g., "WA").')
 offset?: nonnegative integer   // bbox and state only
@@ -442,7 +444,7 @@ magnetic_declination?: { degrees: number | null, source: string } | null  // sou
 { reason: 'invalid_bbox', code: ValidationError, when: 'The bounding box is inverted', recovery: 'Ensure minLat <= maxLat and minLon <= maxLon.' }
 { reason: 'invalid_state', code: ValidationError, when: 'The state code is not one of the 50 US states or DC', recovery: 'Use a USPS code for a state or DC; territories are unsupported — search them with bbox.' }
 { reason: 'conflicting_limit', code: ValidationError, when: 'limit provided together with station_ids', recovery: 'Drop limit, or replace station_ids with bbox or state.' }
-{ reason: 'invalid_station_ids', code: ValidationError, when: 'Expanded identifiers contain an empty token or exceed twenty', recovery: 'Provide 1–20 identifiers after splitting commas, with no empty tokens.' }
+{ reason: 'invalid_station_ids', code: ValidationError, when: 'Empty token or too many IDs after expansion', recovery: 'Remove empty tokens and split the list at the advertised maximum.' }
 { reason: 'upstream_rejected', code: InvalidParams, when: 'The registry rejected the request as malformed', recovery: mode-agnostic in the contract; the throw site sends a hint branched on the mode that built the query — see decision 28 }
 ```
 
@@ -459,13 +461,14 @@ matched:      number          // pre-page matches when matches were withheld or 
 nextOffset?:  number          // only when more matches remain in the available draw
 requested:    string[]        // station_ids mode — the identifiers as the caller spelled them, trimmed
 returned:     string[]        // station_ids mode — the requested identifiers that resolved
-partial:      boolean         // station_ids mode — true when a requested identifier was missing or its alias lookup was unavailable
+partial:      boolean         // station_ids mode — missing, unchecked or deferred IDs
 missing:      string[]        // station_ids mode — completed misses only
+unprocessed:  string[]        // distinct deferred IDs, when nonempty
 unchecked_aliases?: string[]  // alias checks prevented by snapshot unavailability
 notice:       string          // whichever disclosures fired — cap, limit, more than 110 area stations with no limit, missing identifiers, or unavailable supplementary variation
 ```
 
-Only `bbox` can reach the stationinfo row cap. Both `bbox` and `state` accept a `limit` and carry the size sentence; only `station_ids` has a request to reconcile. `returned` and `missing` deduplicate case-insensitively under the first token spelling, distinguishing exact matches from aliases reported by `alias_matches`. Commas split entries before per-token trimming, and the expanded list retains the twenty-identifier bound; empty tokens and excess tokens raise `invalid_station_ids` after the existing mode/limit guards.
+Only `bbox` can reach the stationinfo row cap. Both `bbox` and `state` accept a `limit` and carry the size sentence; only `station_ids` has a request to reconcile. `returned` and `missing` deduplicate case-insensitively under the first token spelling, distinguishing exact matches from aliases reported by `alias_matches`. Commas split entries before per-token trimming, and the expanded list retains the configured input bound (decision 42). Empty tokens and excess tokens raise `invalid_station_ids` after the existing mode/limit guards.
 
 Bbox cap detection reads the drawn row count before any limit. State snapshots are complete and always set `truncated: false`; `upstreamRows` remains advertised for compatibility but is not emitted by state mode. An empty valid state selection stays `station_not_found`; a failed snapshot fetch or validation is an upstream availability error, never an empty result.
 
@@ -721,7 +724,7 @@ PIREPs are already ordered by observation time descending, so a limit there mean
 **27. Whitespace around an identifier is trimmed, and the rejection carries no shape.**
 `ids=KSEA ,KJFK` answers HTTP 400 with `{"status":"error","error":"Must specify station IDs or bounding box, zoom, and density"}`, so one stray space cost the batch every station it could have resolved — verified live against `stationinfo`, where the trimmed form of the same request returns both rows. Padding is not a spelling and not a caller error worth failing a batch over. It is trimmed once at the top of the handler, so the outgoing query, the reconciliation, and the disclosure all read the same value and no invisible padding travels into `requested` as something the caller "wrote". Trimming before the deduplication also collapses `KSEA` and `KSEA ` onto one identifier rather than reporting a phantom repeat.
 
-*The schema rejects empty or whitespace-only entries.* Its `/\S/` grammar deliberately accepts broader registry IDs. After comma expansion, the handler also rejects empty tokens and lists exceeding twenty identifiers (decision 39); it never imposes the weather tools' four-character ICAO shape on buoys and mesonet sites.
+*The schema rejects empty or whitespace-only entries.* Its `/\S/` grammar deliberately accepts broader registry IDs. After comma expansion, the handler also rejects empty tokens and lists exceeding the configured input maximum (decision 42). It never imposes the weather tools' four-character ICAO shape on buoys and mesonet sites.
 
 **28. An upstream rejection is re-raised as a declared reason, and the endpoint and body stay in the logs.**
 Where AWC still rejects a request the framework's status ladder classifies the 400 as `InvalidParams` and annotates it with the redacted endpoint in the message and the upstream response body in `data`. The query string is redacted before it reaches the client, so the identifiers themselves do not escape — but the origin, the path, and AWC's own error text do, and none of them says what the caller should change. The handler re-raises that one classification as `upstream_rejected` with the contract's recovery hint, threading the original through as `cause` so the upstream detail stays in the logs and out of the payload.
@@ -754,7 +757,7 @@ An unresolved three-character code is eligible for US alias lookup. After a comp
 
 *Waypoints are ordered decimal-degree coordinates.* Shortest consecutive longitude arcs and a 1° margin produce an envelope for PIREPs and advisories. Split wrapped envelopes into ordinary ordered bboxes at the date line. A polar envelope spans all longitudes, and an ambiguous 180° leg requires intermediate coordinates. Send one call per applicable tool and box, preserve altitude filters, and reconcile duplicates alongside coverage for each call. Without waypoints, use current METAR positions for both endpoints and located alternates to approximate the area. Name unlocated stations. When an endpoint is unlocated, retain separate endpoint PIREP calls and report the missing advisory area assessment.
 
-*The station list is chunked to each tool's own limit, because the default route already exceeds one.* `aviation_get_metar` bounds `station_ids` to 10 and `aviation_get_taf` to 4, while `alternates` is unbounded — so departure, destination, and three alternates is five stations and an unchunked instruction walks the model into a schema rejection partway through a brief. The instruction splits into as many calls as the bound requires and states the bound when it does; at or under the limit the single-call wording is unchanged.
+*Chunk the station list by processing capacity.* Departure, destination and three alternates already exceed a single TAF batch. The prompt groups stations by each tool’s processing limit so all airports get a lookup in either configuration.
 
 *Departure time guides interpretation of the current TAF.* Check `valid_from <= departure_time < valid_to`. Within validity, read the prevailing timeline from the initial forecast, FM replacements and completed BECMG transitions. Before `transition_end`, describe the prior prevailing conditions and the transition. At that boundary, the target becomes prevailing and stays so until superseded. An unknown end leaves the transition timing uncertain. Include every active TEMPO or PROB overlay, including combined PROB TEMPO, using half-open windows. Carry forward unaffected prevailing elements and use `raw_taf` and `not_decoded` where decoding is incomplete. Historical `as_of` selects an issued bulletin for an earlier time.
 
@@ -818,7 +821,7 @@ Ordinary and urgent PIREP winds receive the magnetic label. AIREP, AMDAR, and un
 
 *No tool defaults a limit.* A METAR page ordered by station ID can concentrate on one region, and a PIREP page ordered by recency can exclude older hazard reports without summarizing their severity (decision 25). Omit `limit` to see all remaining matches. Use `nextOffset` as the next call's `offset` with the same selectors and filters. Filtering and a deterministic order precede the slice. An offset beyond a nonempty draw returns an empty page with the pre-slice count. Each call uses the currently available draw, so changes between calls can move rows. AWC's own cap applies before paging.
 
-*Explicit limits have a served maximum.* METAR and TAF surveys, PIREPs and area station searches clamp oversized limits to 400 and report the effective count in the response, a log and a counter. `AWC_CLAMP_LIMITS=false` advertises and enforces 400 during input validation. Advisories combine independent products and retain their existing limit policy. Named batch sizes remain hard bounds.
+*Explicit limits have a served maximum.* METAR and TAF surveys, PIREPs and area station searches clamp oversized limits to 400 and report the effective count in the response, a log and a counter. `AWC_CLAMP_LIMITS=false` advertises and enforces 400 during input validation. Advisories combine independent products and retain their existing limit policy. Named station batches use the same switch (decision 42).
 
 *One notice, written once.* Every notice writer is last-wins, including the one inside `ctx.enrich.truncated()`, so each handler composes the applicable cap, filter, clamp, paging and size disclosures before writing.
 
@@ -856,6 +859,10 @@ The service resolves the primary stationinfo position without the optional airpo
 Coordinate lookup has one attempt and a three-second total budget. Missing or invalid positions and operational lookup outages keep the existing `id`/integer-`distance` request available with an explicit unverified-radius notice on both response surfaces; stationinfo membership alone never proves a PIREP center invalid. Only the legacy PIREP endpoint's location rejection yields `station_not_recognized`. Caller cancellation and programmer errors propagate. One shared `max(45000, AWC_TIMEOUT_MS)` millisecond deadline includes resolution, candidate draws, retries, backoff, and body reads, preserving configured PIREP per-attempt timeouts. Default configuration stays below the 60-second MCP budget; a configured 60-second attempt requires a corresponding client budget.
 
 **41. Serve AIRMETs independently of SIGMETs and CWAs.** A CONUS G-AIRMET describes one forecast slice. An Alaska AIRMET describes a validity interval. `aviation_get_airmets` preserves those source-specific times and geometry types. The existing advisory selector continues to return SIGMETs and CWAs. Both tools report unavailable source coverage separately from readable empty draws.
+
+For historical requests, send `date` to each applicable feed and `fore` only for CONUS. AWC selects the package. The forecast snapshot can precede or follow the anchor. Retain readable results if one feed rejects the date. On paged hazard calls, `truncated` means another page exists because skipped prefixes are already behind the caller.
+
+**42. Bound station work independently of input size.** Validate up to 100 entries and, for the finder, 100 expanded tokens before deduplication. Process distinct IDs in order up to 20 for station discovery, 10 for METAR and 4 for TAF. This keeps the same upstream request budget while returning useful results on longer routes. `AWC_CLAMP_LIMITS=false` enforces those lower input limits before deduplication. Keep the full request for reconciliation. Report each deferred ID in `unprocessed`, set `partial` and give retry instructions. Only queried IDs can be missing.
 
 ## Known Limitations
 

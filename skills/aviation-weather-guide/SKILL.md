@@ -4,12 +4,12 @@ description: Use aviation_* tools for regional weather surveys, airport comparis
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
 
-Use this guide to combine observations, forecasts, pilot reports, and active advisories. METAR, TAF, PIREP and SIGMET/CWA lookups accept a UTC `as_of` within the past 30 days. Include seconds and a trailing `Z`.
+Use this guide to combine observations, forecasts, pilot reports, and active advisories. METAR, TAF, PIREP, SIGMET/CWA and AIRMET lookups accept a UTC `as_of` within the past 30 days. Include seconds and a trailing `Z`.
 
 ## Identifiers
 
@@ -26,6 +26,8 @@ For a US IATA or FAA code, pass the code in `station_ids` to aviation_find_stati
 
 Resolve the airport and available products with aviation_find_stations when needed, retrieve observations and forecasts for the resolved station, then reconcile requested stations against those that returned data. Preserve missing stations in the assessment rather than silently comparing only the airports that answered.
 
+When `unprocessed` is present, query those IDs separately before comparing airports. Keep the same time anchor and lookback. `missing` describes attempted lookups with no result. An `unchecked_aliases` entry still needs a registry lookup.
+
 ## Workflows
 
 ### Regional survey
@@ -37,6 +39,8 @@ To continue a limited response, reuse its search arguments and set `offset` to `
 ### Past conditions
 
 Anchor METAR and PIREP lookbacks at the assessment time with `as_of`. A historical TAF lookup selects by issuance time. Check the returned issue time and forecast validity separately, since the forecast may have been issued by the anchor and begin later. Carry a retention rejection or an in-range data gap into the assessment. Pass the same anchor to aviation_get_advisories for SIGMETs and CWAs in force at that instant. AWC can shorten the decoded validity when a newer bulletin replaces an earlier one.
+
+Use that anchor for aviation_get_airmets too. For CONUS, compare the selected forecast’s `valid_at` with the report time. The anchor selects the package and `forecast_hour` selects a slice within it. For Alaska, check the advisory interval instead.
 
 ### Airport comparison and route assessment
 

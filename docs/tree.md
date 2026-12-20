@@ -1,6 +1,6 @@
 # aviation-weather-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 09:46:34
+Generated on: 2026-12-20 01:44:13
 
 ```text
 aviation-weather-mcp-server/
@@ -125,6 +125,8 @@ aviation-weather-mcp-server/
 │   │   └── SKILL.md
 │   └── tool-defs-analysis/
 │       └── SKILL.md
+├── patches/
+│   └── @cyanheads%2Fmcp-ts-core@0.13.27.patch
 ├── scripts/
 │   ├── build-changelog.ts
 │   ├── build.ts
@@ -166,7 +168,8 @@ aviation-weather-mcp-server/
 │   │       │   └── aviation-get-taf.tool.ts
 │   │       ├── format-degrees.ts
 │   │       ├── format-sky-condition.ts
-│   │       └── result-page.ts
+│   │       ├── result-page.ts
+│   │       └── station-batch.ts
 │   ├── services/
 │   │   └── aviation-weather/
 │   │       ├── advisory-products.ts
@@ -182,6 +185,7 @@ aviation-weather-mcp-server/
 │   └── index.ts
 ├── tests/
 │   ├── config/
+│   │   ├── env-probe.mjs
 │   │   └── server-config.test.ts
 │   ├── fixtures/
 │   │   ├── airports.json
@@ -235,6 +239,7 @@ aviation-weather-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
