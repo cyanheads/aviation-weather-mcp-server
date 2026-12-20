@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-19
+
+Historical AIRMETs and partial station batches
+
 ## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-10 · ⚠️ Breaking
 
 Query CONUS G-AIRMETs, Alaska AIRMETs, and historical SIGMETs and Center Weather Advisories.
