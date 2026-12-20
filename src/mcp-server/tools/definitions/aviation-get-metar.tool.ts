@@ -13,6 +13,7 @@ import {
   continuationNotice,
   pageResults,
 } from '@/mcp-server/tools/result-page.js';
+import { stationArray, stationBatch } from '@/mcp-server/tools/station-batch.js';
 import { getAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
 import { AWC_MAX_ROWS, isUpstreamCapped } from '@/services/aviation-weather/awc-limits.js';
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
@@ -169,8 +170,13 @@ function categoryNotice(
   surveyed: NormalizedMetar[],
   matched: number,
   capped: boolean,
+  state: string | undefined,
 ): string {
-  const where = capped ? 'inside the capped draw' : 'surveyed in the box';
+  const where = capped
+    ? 'inside the capped draw'
+    : state
+      ? `in AWC's ${state} state survey`
+      : 'surveyed in the box';
   const unrated = surveyed.filter(
     (s) => !(FLIGHT_CATEGORIES as readonly string[]).includes(s.flight_category),
   ).length;
@@ -200,11 +206,14 @@ const SIZE_NOTICE_THRESHOLD = 40;
  * the sentence says so and names the levers that do narrow by place or by
  * condition — the filter only where the caller has not already set it.
  */
-function sizeNotice(shown: number, filtered: boolean): string {
+function sizeNotice(shown: number, filtered: boolean, state: string | undefined): string {
+  const area = state
+    ? 'switch from state to bbox for a smaller area'
+    : 'a smaller bbox is the lever for a smaller area';
   const conditionLever = filtered
     ? ''
     : ' To survey for particular conditions rather than every station, set flight_category.';
-  return `This result returned ${shown} stations because no limit was set. Setting limit bounds the response without changing the area searched, but it keeps the first stations by station ID ascending — an alphabetical slice, not a region — so a smaller bbox is the lever for a smaller area.${conditionLever}`;
+  return `This result returned ${shown} stations because no limit was set. Setting limit bounds the response without changing the area searched, but it keeps the first stations by station ID ascending — an alphabetical slice, not a region — so ${area}.${conditionLever}`;
 }
 
 /** The schema ceiling of `hours`, past which raising it cannot draw more. */
@@ -230,27 +239,23 @@ function noDataHint(mode: 'station_ids' | 'bbox', hours: number): string {
 export const aviationGetMetar = tool('aviation_get_metar', {
   title: 'Get METAR Weather Observations',
   description:
-    'Get current or historical METAR observations for 1–10 named stations, a bounding box, or a US state or DC. Named lookups keep all observations that AWC drew within the window. Surveys keep the latest observation per station in the draw, with optional flight_category and limit. Results include decoded weather, wind, visibility, ceiling and flight category plus the raw METAR. Use aviation_find_stations to resolve or verify station identifiers.',
+    'Get current or historical METAR observations for up to 10 distinct named stations per lookup, a bounding box, or a US state or DC. Named lookups keep all observations that AWC drew within the window. Surveys keep the latest observation per station in the draw, with optional flight_category and limit. Results include decoded weather, wind, visibility, ceiling and flight category plus the raw METAR. Use aviation_find_stations to resolve or verify station identifiers.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    station_ids: z
-      .array(
-        z
-          .string()
-          .regex(
-            /^[A-Za-z0-9]{4}$/,
-            'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.',
-          )
-          .describe(
-            'ICAO station ID: 4 ASCII letters or digits, case-insensitive and normalized to uppercase (e.g., KSEA, KJFK, K0S9).',
-          ),
-      )
-      .min(1)
-      .max(10)
-      .optional()
-      .describe(
-        'ICAO station IDs to query. 1–10 stations per call. Returns all drawn observations inside hours, subject to the upstream cap. Use bbox or state to search an area.',
-      ),
+    station_ids: stationArray(
+      'aviation_get_metar',
+      z
+        .string()
+        .regex(
+          /^[A-Za-z0-9]{4}$/,
+          'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.',
+        )
+        .describe(
+          'ICAO station ID: 4 ASCII letters or digits, case-insensitive and normalized to uppercase (e.g., KSEA, KJFK, K0S9).',
+        ),
+    ).describe(
+      'ICAO station IDs to query. Supply up to maxItems IDs. The first 10 distinct IDs are checked. Retry unprocessed IDs separately. Returns all drawn observations inside hours, subject to the upstream cap. Use bbox or state to search an area.',
+    ),
     bbox: BboxSchema.optional(),
     state: z
       .string()
@@ -303,7 +308,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
             flight_category: z
               .string()
               .describe(
-                'Flight category: VFR, MVFR, IFR, or LIFR based on ceiling and visibility.',
+                'Flight category based on ceiling and visibility (VFR, MVFR, IFR, or LIFR), or unknown when AWC omits it.',
               ),
             metar_type: z
               .string()
@@ -430,7 +435,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
     {
       reason: 'no_stations_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No station returned METAR data — none of the requested IDs, or no station inside the bounding box.',
+      when: 'No queried station or station in the bbox or state survey returned METAR data.',
       // A station that transmits no METAR is an ordinary answer to the lookup,
       // not an incident — keep it out of the level upstream faults occupy.
       severity: 'notice',
@@ -502,16 +507,22 @@ export const aviationGetMetar = tool('aviation_get_metar', {
       .describe(
         'Distinct station IDs that produced at least one observation. Counted per station, not per row — with hours > 1 a station reporting six times still appears once. Present only on a station_ids lookup.',
       ),
+    unprocessed: z
+      .array(z.string().describe('A distinct identifier to retry.'))
+      .optional()
+      .describe(
+        'Station IDs beyond the lookup capacity, in request order. Absent when every ID was checked.',
+      ),
     partial: z
       .boolean()
       .optional()
       .describe(
-        'True when a requested station produced no observation. False affirms the result covers every requested station, so full coverage is distinguishable from a short batch rather than being inferred from the count. Present only on a station_ids lookup.',
+        'True when an ID was deferred or a requested station produced no observation. False affirms the result covers every requested station, so full coverage is distinguishable from a short batch rather than being inferred from the count. Present only on a station_ids lookup.',
       ),
     missing: z
       .array(z.string().describe('A requested ICAO station ID that produced no observation.'))
       .optional()
-      .describe('Requested station IDs absent from the result. Absent when none are missing.'),
+      .describe('Queried station IDs absent from the result. Absent when none are missing.'),
     truncated: z
       .boolean()
       .optional()
@@ -567,6 +578,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
     requested: { render: (ids) => `**Requested:** ${ids?.join(', ')}` },
     returned: { render: (ids) => `**Returned:** ${ids?.join(', ')}` },
     missing: { render: (ids) => `**No data returned for:** ${ids?.join(', ')}` },
+    unprocessed: { render: (ids) => `**Unprocessed:** ${ids?.join(', ')}` },
     partial: { label: 'Partial result' },
     truncated: { label: 'Truncated at the upstream row cap' },
     shown: { label: 'Stations returned' },
@@ -578,10 +590,10 @@ export const aviationGetMetar = tool('aviation_get_metar', {
   },
 
   async handler(input, ctx) {
-    const stationIds = input.station_ids?.map((id) => id.toUpperCase());
+    const requested = input.station_ids?.map((id) => id.toUpperCase());
     const state = input.state?.toUpperCase();
 
-    const locationCount = Number(!!stationIds) + Number(!!input.bbox) + Number(!!state);
+    const locationCount = Number(!!requested) + Number(!!input.bbox) + Number(!!state);
     if (locationCount === 0) {
       throw ctx.fail('missing_location', 'Provide station_ids, bbox, or state.');
     }
@@ -606,10 +618,10 @@ export const aviationGetMetar = tool('aviation_get_metar', {
 
     // A location-mode mistake is reported ahead of this, matching the order the
     // sibling tools use for a filter that belongs to only one mode.
-    if (stationIds && input.offset !== undefined) {
+    if (requested && input.offset !== undefined) {
       throw ctx.fail('conflicting_offset', 'offset applies only to bbox and state surveys.');
     }
-    if (stationIds && input.limit != null) {
+    if (requested && input.limit != null) {
       throw ctx.fail(
         'conflicting_limit',
         'limit bounds an area survey and has no effect on a named list of identifiers.',
@@ -618,12 +630,14 @@ export const aviationGetMetar = tool('aviation_get_metar', {
 
     // Deduplicated once, so the notice names each category a single time.
     const categories = input.flight_category && [...new Set(input.flight_category)];
-    if (stationIds && categories) {
+    if (requested && categories) {
       throw ctx.fail(
         'conflicting_flight_category',
         'flight_category narrows an area survey and has no effect on a named list of identifiers.',
       );
     }
+    const batch = requested ? stationBatch('aviation_get_metar', requested, ctx.log) : undefined;
+    const stationIds = batch?.query;
 
     ctx.log.info('Fetching METARs', {
       stationIds,
@@ -650,13 +664,17 @@ export const aviationGetMetar = tool('aviation_get_metar', {
       throw ctx.fail(
         'no_stations_found',
         stationIds
-          ? `No METAR data found for ${stationIds.join(', ')} in the ${window}.`
+          ? `No METAR data found for ${stationIds.join(', ')} in the ${window}.${batch?.retry ?? ''}`
           : (input.as_of
               ? `No station ${state ? `in AWC's ${state} survey` : 'inside the bounding box'} reported a METAR in the ${input.hours} hour(s)`
               : `No station ${state ? `in AWC's ${state} survey` : 'inside the bounding box'} reported a METAR in the past ${input.hours} hour(s).`) +
               (input.as_of ? ` for the window ending at ${input.as_of}.` : ''),
         {
-          ...(stationIds ? { stationIds } : state ? { state } : { bbox: input.bbox }),
+          ...(stationIds
+            ? { stationIds, ...batch?.deferred }
+            : state
+              ? { state }
+              : { bbox: input.bbox }),
           recovery: {
             hint: state
               ? `${input.hours < MAX_HOURS ? 'Raise hours or search' : 'Search'} with a bounding box. Check available products with aviation_find_stations.`
@@ -666,14 +684,19 @@ export const aviationGetMetar = tool('aviation_get_metar', {
       );
     }
 
-    if (stationIds) {
+    if (batch) {
       // Upstream drops a station that produced nothing without reporting it, so
       // a short batch is otherwise indistinguishable from a complete one.
       // Reconcile on distinct station IDs — hours > 1 returns a row per
       // observation.
       const returned = [...new Set(drawn.map((o) => o.station_id))];
-      const missing = stationIds.filter((id) => !returned.includes(id));
-      ctx.enrich({ requested: stationIds, returned, partial: missing.length > 0 });
+      const missing = batch.processed.filter((id) => !returned.includes(id));
+      ctx.enrich({
+        requested: batch.requested,
+        ...batch.deferred,
+        returned,
+        partial: missing.length > 0 || !!batch.retry,
+      });
       const capped = isUpstreamCapped(drawn.length);
       if (missing.length > 0) {
         ctx.enrich({ missing });
@@ -682,14 +705,14 @@ export const aviationGetMetar = tool('aviation_get_metar', {
         ctx.enrich.truncated({
           shown: returned.length,
           cap: AWC_MAX_ROWS,
-          guidance: `AWC reached its ${AWC_MAX_ROWS}-observation cap. Missing stations may have observations that the cap excluded. ${input.hours > 1 ? 'Use shorter hours and ' : 'Use '}successive earlier as_of windows to retrieve separate time slices.`,
+          guidance: `AWC reached its ${AWC_MAX_ROWS}-observation cap. Missing stations may have observations that the cap excluded. ${input.hours > 1 ? 'Use shorter hours and ' : 'Use '}successive earlier as_of windows to retrieve separate time slices.${batch.retry}`,
         });
         ctx.enrich({ upstreamRows: drawn.length });
       } else if (missing.length > 0) {
         ctx.enrich.notice(
-          `No data returned for ${missing.join(', ')}. Three conditions produce this and the response cannot tell them apart: the ID may not be a known station, the station may transmit no METARs, or it may have reported nothing inside the ${input.hours}-hour lookback. ${input.hours < MAX_HOURS ? 'Widen hours, or verify' : 'Verify'} the IDs with aviation_find_stations.`,
+          `No data returned for ${missing.join(', ')}. Three conditions produce this and the response cannot tell them apart: the ID may not be a known station, the station may transmit no METARs, or it may have reported nothing inside the ${input.hours}-hour lookback. ${input.hours < MAX_HOURS ? 'Widen hours, or verify' : 'Verify'} the IDs with aviation_find_stations.${batch.retry}`,
         );
-      }
+      } else if (batch.retry) ctx.enrich.notice(batch.retry.trim());
 
       ctx.log.info('METARs retrieved', { count: drawn.length, missing: missing.length });
       return { observations: drawn };
@@ -736,7 +759,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
         ? `AWC served ${drawn.length} observations for this query, its per-request maximum, so stations inside the ${state ? 'state survey' : 'box'} are missing from this result — the draw reached only ${stations.length} of them. ${capLevers} Use successive earlier as_of values to retrieve separate time slices.`
         : null,
       categories && matched < stations.length
-        ? categoryNotice(categories, stations, matched, capped)
+        ? categoryNotice(categories, stations, matched, capped, state)
         : null,
       input.offset !== undefined
         ? `Returned ${shown} of ${matched} matches from offset ${input.offset} in this draw.`
@@ -745,7 +768,9 @@ export const aviationGetMetar = tool('aviation_get_metar', {
           : null,
       clampNotice,
       nextOffset === undefined ? null : continuationNotice(nextOffset),
-      input.limit == null && shown > SIZE_NOTICE_THRESHOLD ? sizeNotice(shown, !!categories) : null,
+      input.limit == null && shown > SIZE_NOTICE_THRESHOLD
+        ? sizeNotice(shown, !!categories, state)
+        : null,
     ]
       .filter(Boolean)
       .join(' ');

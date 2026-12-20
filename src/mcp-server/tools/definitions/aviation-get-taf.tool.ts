@@ -12,6 +12,7 @@ import {
   continuationNotice,
   pageResults,
 } from '@/mcp-server/tools/result-page.js';
+import { stationArray, stationBatch } from '@/mcp-server/tools/station-batch.js';
 import { getAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
 import { AWC_MAX_ROWS, isUpstreamCapped } from '@/services/aviation-weather/awc-limits.js';
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
@@ -204,25 +205,23 @@ const ForecastPeriodSchema = z
 export const aviationGetTaf = tool('aviation_get_taf', {
   title: 'Get Terminal Aerodrome Forecast (TAF)',
   description:
-    'Get Terminal Aerodrome Forecasts (TAFs) for 1–4 named stations, an area bounding box, or a US state or DC. Returns forecast periods, winds, wind shear, visibility, weather, cloud layers, vertical visibility, and raw TAFs. Check each forecast’s validity window for the time of interest. Use aviation_find_stations to check station forecast capability.',
+    'Get Terminal Aerodrome Forecasts (TAFs) for up to 4 distinct named stations per lookup, an area bounding box, or a US state or DC. Returns forecast periods, winds, wind shear, visibility, weather, cloud layers, vertical visibility, and raw TAFs. Check each forecast’s validity window for the time of interest. Use aviation_find_stations to check station forecast capability.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    station_ids: z
-      .array(
-        z
-          .string()
-          .regex(
-            /^[A-Za-z0-9]{4}$/,
-            'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.',
-          )
-          .describe(
-            'ICAO station ID: 4 ASCII letters or digits, case-insensitive and normalized to uppercase (e.g., KSEA, KJFK, K36U).',
-          ),
-      )
-      .min(1)
-      .max(4)
-      .optional()
-      .describe('ICAO station IDs to query. 1–4 stations per call.'),
+    station_ids: stationArray(
+      'aviation_get_taf',
+      z
+        .string()
+        .regex(
+          /^[A-Za-z0-9]{4}$/,
+          'Use a 4-character ICAO ID containing ASCII letters or digits (e.g., KSEA, K0S9), in either case. For a US IATA/FAA code, pass it in station_ids to aviation_find_stations and choose the intended station with a reported ICAO ID. Use bbox for discovery outside US alias coverage.',
+        )
+        .describe(
+          'ICAO station ID: 4 ASCII letters or digits, case-insensitive and normalized to uppercase (e.g., KSEA, KJFK, K36U).',
+        ),
+    ).describe(
+      'ICAO station IDs to query. Supply up to maxItems IDs. The first 4 distinct IDs are checked. Retry unprocessed IDs separately.',
+    ),
     bbox: z
       .object({
         minLat: z
@@ -363,7 +362,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
     {
       reason: 'no_taf_available',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The selected stations or survey returned no forecasts for the requested time.',
+      when: 'The queried stations or survey returned no forecasts for the requested time.',
       // Most airports issue no TAF at all, so a miss is an ordinary answer to
       // the lookup rather than an incident.
       severity: 'notice',
@@ -408,16 +407,22 @@ export const aviationGetTaf = tool('aviation_get_taf', {
       .array(z.string().describe('An ICAO station ID present in the result.'))
       .optional()
       .describe('Distinct station IDs that produced a forecast.'),
+    unprocessed: z
+      .array(z.string().describe('A distinct identifier to retry.'))
+      .optional()
+      .describe(
+        'Station IDs beyond the lookup capacity, in request order. Absent when every ID was checked.',
+      ),
     partial: z
       .boolean()
       .optional()
       .describe(
-        'True when a requested station produced no forecast. False affirms the result covers every requested station, so full coverage is distinguishable from a short batch rather than being inferred from the count.',
+        'True when an ID was deferred or a requested station produced no forecast. False affirms the result covers every requested station, so full coverage is distinguishable from a short batch rather than being inferred from the count.',
       ),
     missing: z
       .array(z.string().describe('A requested ICAO station ID that produced no forecast.'))
       .optional()
-      .describe('Requested station IDs absent from the result. Absent when none are missing.'),
+      .describe('Queried station IDs absent from the result. Absent when none are missing.'),
     notice: z
       .string()
       .optional()
@@ -431,6 +436,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
     requested: { render: (ids) => `**Requested:** ${ids?.join(', ')}` },
     returned: { render: (ids) => `**Returned:** ${ids?.join(', ')}` },
     missing: { render: (ids) => `**No forecast returned for:** ${ids?.join(', ')}` },
+    unprocessed: { render: (ids) => `**Unprocessed:** ${ids?.join(', ')}` },
     partial: { label: 'Partial result' },
     truncated: { label: 'Truncated at the upstream row cap' },
     cap: { label: 'Upstream row maximum' },
@@ -440,14 +446,11 @@ export const aviationGetTaf = tool('aviation_get_taf', {
   },
 
   async handler(input, ctx) {
-    const stationIds = input.station_ids?.map((id) => id.toUpperCase());
+    const requested = input.station_ids?.map((id) => id.toUpperCase());
     const state = input.state?.toUpperCase();
     const { bbox, offset, as_of: asOf } = input;
-    const location = stationIds ?? (bbox ? { bbox } : state ? { state } : undefined);
-    if (!location) {
-      throw ctx.fail('missing_location', 'Provide station_ids, bbox, or state.');
-    }
-    if (Number(!!stationIds) + Number(!!bbox) + Number(!!state) > 1) {
+
+    if (Number(!!requested) + Number(!!bbox) + Number(!!state) > 1) {
       throw ctx.fail(
         'conflicting_location',
         'Provide exactly one of station_ids, bbox, and state.',
@@ -459,12 +462,16 @@ export const aviationGetTaf = tool('aviation_get_taf', {
     if (state && !isSupportedState(state)) {
       throw ctx.fail('invalid_state', `Unsupported state code: ${state}.`);
     }
-    if (stationIds && offset !== undefined) {
+    if (requested && offset !== undefined) {
       throw ctx.fail('conflicting_offset', 'offset applies only to bbox and state surveys.');
     }
-    if (stationIds && input.limit !== undefined) {
+    if (requested && input.limit !== undefined) {
       throw ctx.fail('conflicting_limit', 'limit applies to bbox and state surveys.');
     }
+    const batch = requested ? stationBatch('aviation_get_taf', requested, ctx.log) : undefined;
+    const stationIds = batch?.query;
+    const location = stationIds ?? (bbox ? { bbox } : state ? { state } : undefined);
+    if (!location) throw ctx.fail('missing_location', 'Provide station_ids, bbox, or state.');
     ctx.log.info('Fetching TAFs', { location });
     const svc = getAviationWeatherService();
     const forecasts = asOf
@@ -477,9 +484,9 @@ export const aviationGetTaf = tool('aviation_get_taf', {
         stationIds?.join(', ') ?? (state ? `AWC's ${state} survey` : 'the bounding box');
       throw ctx.fail(
         'no_taf_available',
-        `No TAF data found for: ${scope}${anchor}`,
+        `No TAF data found for: ${scope}${anchor}${batch?.retry ?? ''}`,
         stationIds
-          ? { stationIds }
+          ? { stationIds, ...batch?.deferred }
           : {
               ...(state ? { state } : { bbox }),
               recovery: {
@@ -488,7 +495,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
             },
       );
     }
-    if (!stationIds) {
+    if (!batch) {
       const capped = isUpstreamCapped(forecasts.length);
       const { limit, notice: clampNotice } = clampResultLimit(
         input.limit,
@@ -537,14 +544,19 @@ export const aviationGetTaf = tool('aviation_get_taf', {
     // a route check asking for departure, destination, and alternate cannot see
     // which leg came back empty — or that anything is missing at all.
     const returned = [...new Set(forecasts.map((f) => f.station_id))];
-    const missing = stationIds.filter((id) => !returned.includes(id));
-    ctx.enrich({ requested: stationIds, returned, partial: missing.length > 0 });
+    const missing = batch.processed.filter((id) => !returned.includes(id));
+    ctx.enrich({
+      requested: batch.requested,
+      ...batch.deferred,
+      returned,
+      partial: missing.length > 0 || !!batch.retry,
+    });
     if (missing.length > 0) {
       ctx.enrich({ missing });
       ctx.enrich.notice(
-        `No forecast returned for ${missing.join(', ')}. Two conditions produce this and the response cannot tell them apart: the ID may not be a known station, or the station may issue no TAFs. Check data_types from aviation_find_stations to confirm TAF capability.`,
+        `No forecast returned for ${missing.join(', ')}. Two conditions produce this and the response cannot tell them apart: the ID may not be a known station, or the station may issue no TAFs. Check data_types from aviation_find_stations to confirm TAF capability.${batch.retry}`,
       );
-    }
+    } else if (batch.retry) ctx.enrich.notice(batch.retry.trim());
 
     ctx.log.info('TAFs retrieved', { count: forecasts.length, missing: missing.length });
     return { forecasts };

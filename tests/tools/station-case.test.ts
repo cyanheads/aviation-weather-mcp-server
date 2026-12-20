@@ -51,6 +51,29 @@ const weather = [
 ];
 
 describe('station case at the framework boundary', () => {
+  for (const [tool, cap, reason] of [
+    [aviationGetMetar, 10, 'no_stations_found'],
+    [aviationGetTaf, 4, 'no_taf_available'],
+  ] as const) {
+    it(`${tool.name} validates the tail before sending only the distinct prefix and reports retries on a miss`, async () => {
+      const ids = Array.from({ length: cap }, (_, i) => `KZZ${i}`);
+      const invalid = await runToolContract(tool, { station_ids: [...ids, 'KBOS', 'ßZZZ'] });
+      expect(invalid.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(fetchWithTimeout).not.toHaveBeenCalled();
+      vi.mocked(fetchWithTimeout).mockResolvedValue(new Response(null, { status: 204 }));
+      const result = await runToolContract(tool, { station_ids: [...ids, 'kbos', 'KBOS', ...ids] });
+      expect(fetchWithTimeout).toHaveBeenCalledOnce();
+      expect(
+        new URL(String(vi.mocked(fetchWithTimeout).mock.calls[0]?.[0])).searchParams.get('ids'),
+      ).toBe(ids.join(','));
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason, unprocessed: ['KBOS'], recovery: { hint: expect.any(String) } } },
+      });
+      expect(JSON.stringify(result.content)).toMatch(/Retry.*KBOS/);
+    });
+  }
   for (const { tool, input, key, value, reason } of weather) {
     it(`${tool.name} normalizes before querying and retains empty-result recovery`, async () => {
       vi.mocked(fetchWithTimeout).mockResolvedValue(new Response(null, { status: 204 }));

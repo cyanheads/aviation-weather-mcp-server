@@ -32,8 +32,8 @@
   "user_config": {
     "AWC_CLAMP_LIMITS": {
       "type": "string",
-      "title": "Clamp oversized result limits",
-      "description": "Set to false to reject oversized result limits. Defaults to true.",
+      "title": "Clamp row and station limits",
+      "description": "Defer excess station IDs and clamp supported row limits to 400. Set to false to reject oversized requests. Defaults to true.",
       "default": ""
     }
   }

@@ -12,6 +12,7 @@ import {
   continuationNotice,
   pageResults,
 } from '@/mcp-server/tools/result-page.js';
+import { stationArray, stationBatch, submittedLimit } from '@/mcp-server/tools/station-batch.js';
 import { getAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
 import { AWC_MAX_ROWS, isUpstreamCapped } from '@/services/aviation-weather/awc-limits.js';
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
@@ -146,25 +147,21 @@ export const aviationFindStations = tool('aviation_find_stations', {
   title: 'Find Aviation Weather Stations',
   description:
     'Resolve airports and weather reporting stations by exact registry ID or published US IATA/FAA alias, or discover stations within a bounding box or US state. Returns identifier variants, coordinates, elevation, and available data types (METAR, TAF, SYNOP, etc.). Exact registry identifiers include ICAO IDs and buoy and mesonet IDs. Alias lookup returns every US station that matches after an exact miss. Provide exactly one of station_ids, bbox, or state. limit caps the response for bbox and state searches without changing the area searched.',
-  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    station_ids: z
-      .array(
-        z
-          .string()
-          // Not the four-character pattern the weather tools use: the registry
-          // carries buoys and mesonet sites with no ICAO, IATA, or FAA
-          // identifier at all, so a shape constraint would reject a working
-          // search. Empty and whitespace-only are the only rejectable entries.
-          .regex(/\S/, 'Each station_ids entry must not be empty or whitespace-only.')
-          .describe('One station identifier or comma-separated identifiers (e.g., KSEA,KJFK).'),
-      )
-      .min(1)
-      .max(20)
-      .optional()
-      .describe(
-        '1–20 station identifiers after splitting commas and trimming. Empty tokens are rejected. Exact registry IDs take precedence (e.g., KSEA, K0S9, NUET2). After an exact miss, three ASCII letters or digits (e.g., SEA, 0S9) are checked against published US IATA and FAA aliases. Use bbox to discover stations by location outside US alias coverage.',
-      ),
+    station_ids: stationArray(
+      'aviation_find_stations',
+      z
+        .string()
+        // Not the four-character pattern the weather tools use: the registry
+        // carries buoys and mesonet sites with no ICAO, IATA, or FAA
+        // identifier at all, so a shape constraint would reject a working
+        // search. Empty and whitespace-only are the only rejectable entries.
+        .regex(/\S/, 'Each station_ids entry must not be empty or whitespace-only.')
+        .describe('One station identifier or comma-separated identifiers (e.g., KSEA,KJFK).'),
+    ).describe(
+      'Supply up to maxItems identifiers after splitting commas and trimming. Empty tokens are rejected. The first 20 distinct identifiers are checked. Retry unprocessed IDs separately. Exact registry IDs take precedence (e.g., KSEA, K0S9, NUET2). After an exact miss, three ASCII letters or digits (e.g., SEA, 0S9) are checked against published US IATA and FAA aliases. Use bbox to discover stations by location outside US alias coverage.',
+    ),
     bbox: BboxSchema.optional(),
     state: z
       .string()
@@ -255,14 +252,13 @@ export const aviationFindStations = tool('aviation_find_stations', {
     {
       reason: 'invalid_station_ids',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Comma-separated station_ids contain an empty token or expand beyond twenty identifiers.',
-      recovery:
-        'Provide 1–20 station identifiers after splitting commas; remove empty tokens and trim surrounding whitespace.',
+      when: 'Comma-separated station_ids contain an empty token or expand beyond the advertised maxItems.',
+      recovery: 'Stay within maxItems after splitting commas and remove empty tokens.',
     },
     {
       reason: 'station_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'None of the requested IDs match any known station, or the bbox or state search found none.',
+      when: 'No queried ID matched a station, or the bbox or state search found none.',
       // An identifier the registry does not list is an ordinary answer to a
       // lookup, not an incident.
       severity: 'notice',
@@ -311,7 +307,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'limit was provided together with station_ids, where the caller has already named the set.',
       recovery:
-        'Drop limit to resolve every identifier you named, or replace station_ids with bbox or state to run an area search the limit can bound.',
+        'Drop limit to look up named identifiers, or replace station_ids with bbox or state to run an area search the limit can bound.',
     },
     {
       reason: 'conflicting_offset',
@@ -384,11 +380,17 @@ export const aviationFindStations = tool('aviation_find_stations', {
       .describe(
         'Requested identifiers that resolved, spelled as the caller wrote them rather than as upstream returned them. Deduplicated the way upstream deduplicates: a repeated or differently-cased identifier appears once, under its first spelling. Present only on a station_ids lookup.',
       ),
+    unprocessed: z
+      .array(z.string().describe('A distinct identifier to retry.'))
+      .optional()
+      .describe(
+        'Station IDs beyond the lookup capacity, in request order. Absent when every ID was checked.',
+      ),
     partial: z
       .boolean()
       .optional()
       .describe(
-        'True when a requested identifier was unresolved or its alias check could not run. False affirms every requested identifier resolved. Use this flag to assess coverage because case variants and duplicate IDs collapse, and one alias can match multiple stations. Present only on a station_ids lookup.',
+        'True when an ID was deferred or a requested identifier was unresolved or its alias check could not run. False affirms every requested identifier resolved. Use this flag to assess coverage because case variants and duplicate IDs collapse, and one alias can match multiple stations. Present only on a station_ids lookup.',
       ),
     missing: z
       .array(z.string().describe('A requested identifier that resolved to no station.'))
@@ -420,6 +422,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
     returned: { render: (ids) => `**Resolved:** ${ids?.join(', ')}` },
     missing: { render: (ids) => `**Resolved to nothing:** ${ids?.join(', ')}` },
     unchecked_aliases: { render: (ids) => `**US aliases not checked:** ${ids?.join(', ')}` },
+    unprocessed: { render: (ids) => `**Unprocessed:** ${ids?.join(', ')}` },
     partial: { label: 'Partial result' },
   },
 
@@ -429,11 +432,11 @@ export const aviationFindStations = tool('aviation_find_stations', {
     // HTTP 400 and loses both stations. Trimmed once here, so the outgoing
     // query, the reconciliation, and the disclosure all read the same value and
     // no invisible padding travels into the trailer as a caller's "spelling".
-    const stationIds = input.station_ids?.flatMap((id) =>
+    const requested = input.station_ids?.flatMap((id) =>
       id.split(',').map((token) => token.trim()),
     );
 
-    if (!stationIds?.length && !input.bbox && !input.state) {
+    if (!requested?.length && !input.bbox && !input.state) {
       throw ctx.fail(
         'missing_search_criteria',
         'At least one of station_ids, bbox, or state is required.',
@@ -441,7 +444,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
     }
 
     const locationModeCount =
-      (stationIds?.length ? 1 : 0) + (input.bbox ? 1 : 0) + (input.state ? 1 : 0);
+      (requested?.length ? 1 : 0) + (input.bbox ? 1 : 0) + (input.state ? 1 : 0);
     if (locationModeCount > 1) {
       throw ctx.fail('conflicting_location', 'Provide exactly one of station_ids, bbox, or state.');
     }
@@ -459,22 +462,32 @@ export const aviationFindStations = tool('aviation_find_stations', {
 
     // A location-mode mistake is reported ahead of this, matching the order the
     // sibling tools use for a filter that belongs to only one mode.
-    if (stationIds?.length && input.limit != null) {
+    if (requested?.length && input.limit != null) {
       throw ctx.fail(
         'conflicting_limit',
         'limit bounds an area search and has no effect on a named list of identifiers.',
       );
     }
-    if (stationIds?.length && input.offset !== undefined) {
+    if (requested?.length && input.offset !== undefined) {
       throw ctx.fail('conflicting_offset', 'offset applies only to bbox and state searches.');
     }
 
-    if (stationIds && (stationIds.length > 20 || stationIds.some((id) => id.length === 0))) {
+    const maximum = submittedLimit('aviation_find_stations');
+    if (requested && (requested.length > maximum || requested.some((id) => id.length === 0))) {
       throw ctx.fail(
         'invalid_station_ids',
-        'station_ids must expand to 1–20 nonempty identifiers; remove empty comma-separated tokens.',
+        `station_ids must expand to 1–${maximum} nonempty identifiers. Remove empty tokens.`,
+        {
+          recovery: {
+            hint: `Provide 1–${maximum} identifiers after splitting commas and remove empty tokens.`,
+          },
+        },
       );
     }
+    const batch = requested
+      ? stationBatch('aviation_find_stations', requested, ctx.log)
+      : undefined;
+    const stationIds = batch?.query;
 
     ctx.log.info('Finding aviation stations', {
       stationIds,
@@ -519,8 +532,8 @@ export const aviationFindStations = tool('aviation_find_stations', {
         // never sent.
         throw ctx.fail(
           'upstream_rejected',
-          'The AWC station registry rejected this request as malformed.',
-          { recovery: { hint: upstreamRejectionHint(mode) } },
+          `The AWC station registry rejected this request as malformed.${batch?.retry ?? ''}`,
+          { ...batch?.deferred, recovery: { hint: upstreamRejectionHint(mode) } },
           { cause: error },
         );
       }
@@ -531,13 +544,20 @@ export const aviationFindStations = tool('aviation_find_stations', {
       if (uncheckedAliases.length) {
         throw ctx.fail(
           'alias_lookup_unavailable',
-          `The US station snapshot was unavailable for alias lookup: ${uncheckedAliases.join(', ')}.`,
-          { unchecked_aliases: uncheckedAliases },
+          `The US station snapshot was unavailable for alias lookup: ${uncheckedAliases.join(', ')}.${batch?.retry ?? ''}`,
+          { ...batch?.deferred, unchecked_aliases: uncheckedAliases },
         );
       }
-      throw ctx.fail('station_not_found', 'No stations found matching the search criteria.', {
-        recovery: { hint: notFoundHint(mode) },
-      });
+      throw ctx.fail(
+        'station_not_found',
+        batch?.retry
+          ? `No stations matched the queried IDs.${batch.retry}`
+          : 'No stations found matching the search criteria.',
+        {
+          ...batch?.deferred,
+          recovery: { hint: notFoundHint(mode) },
+        },
+      );
     }
 
     const matched = stations.length;
@@ -593,7 +613,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
     if (nextOffset !== undefined) ctx.enrich({ nextOffset });
 
     const namedNotices: string[] = [];
-    if (stationIds?.length) {
+    if (batch) {
       const exactIds = new Set(stations.filter((s) => !s.aliasOnly).map((s) => s.id.toUpperCase()));
       const resolvedAliases = new Set(
         stations.flatMap((s) => s.alias_matches?.map(({ code }) => code.toUpperCase()) ?? []),
@@ -605,7 +625,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
       // lands in neither twice: naming one unresolved identifier twice would
       // repeat it in the notice as well.
       const seen = new Set<string>();
-      for (const requestedId of stationIds) {
+      for (const requestedId of batch.processed) {
         const key = requestedId.toUpperCase();
         const aliasEligible = STATION_ALIAS_CODE.test(requestedId);
         const exact = exactIds.has(key);
@@ -617,9 +637,10 @@ export const aviationFindStations = tool('aviation_find_stations', {
         else if (!aliasEligible || !unchecked.has(key)) missing.push(requestedId);
       }
       ctx.enrich({
-        requested: stationIds,
+        requested: batch.requested,
+        ...batch.deferred,
         returned,
-        partial: missing.length > 0 || uncheckedAliases.length > 0,
+        partial: missing.length > 0 || uncheckedAliases.length > 0 || !!batch.retry,
       });
       if (missing.length > 0) {
         ctx.enrich({ missing });
@@ -637,6 +658,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
         'Airport magnetic variation is unavailable because the supplementary AWC airport lookup failed or timed out. Station results remain valid; retry station_ids to request published variation.',
       );
     }
+    if (batch?.retry) namedNotices.push(batch.retry.trim());
     if (namedNotices.length) ctx.enrich.notice(namedNotices.join(' '));
 
     ctx.log.info('Stations found', { count: shown, matched, drawnRows });

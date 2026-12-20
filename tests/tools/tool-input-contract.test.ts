@@ -20,14 +20,72 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { aviationFindStations } from '@/mcp-server/tools/definitions/aviation-find-stations.tool.js';
 import { aviationGetAdvisories } from '@/mcp-server/tools/definitions/aviation-get-advisories.tool.js';
+import { aviationGetAirmets } from '@/mcp-server/tools/definitions/aviation-get-airmets.tool.js';
 import { aviationGetMetar } from '@/mcp-server/tools/definitions/aviation-get-metar.tool.js';
 import { aviationGetPireps } from '@/mcp-server/tools/definitions/aviation-get-pireps.tool.js';
 import { aviationGetTaf } from '@/mcp-server/tools/definitions/aviation-get-taf.tool.js';
 
+it.each([false, true])(
+  'aligns advertised and enforced station ceilings with clamp=%s',
+  async (clamp) => {
+    vi.stubEnv('AWC_CLAMP_LIMITS', String(clamp));
+    vi.resetModules();
+    try {
+      const [
+        { aviationFindStations: finder },
+        { aviationGetMetar: metar },
+        { aviationGetTaf: taf },
+      ] = await Promise.all([
+        import('@/mcp-server/tools/definitions/aviation-find-stations.tool.js'),
+        import('@/mcp-server/tools/definitions/aviation-get-metar.tool.js'),
+        import('@/mcp-server/tools/definitions/aviation-get-taf.tool.js'),
+      ]);
+      for (const [tool, cap] of [
+        [finder, 20],
+        [metar, 10],
+        [taf, 4],
+      ] as const) {
+        const maximum = clamp ? 100 : cap;
+        const schema = z.toJSONSchema(tool.input, { io: 'input' });
+        expect(schema.properties?.station_ids).toMatchObject({ minItems: 1, maxItems: maximum });
+        const ids = Array(maximum).fill('KSEA');
+        expect(tool.input.safeParse({ station_ids: ids }).success).toBe(true);
+        expect(tool.input.safeParse({ station_ids: [...ids, 'KSEA'] }).success).toBe(false);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  },
+);
+
 const bbox = { minLat: 40, minLon: -90, maxLat: 45, maxLon: -85 };
+
+it('advertises live access for registry searches', () => {
+  expect(aviationFindStations.annotations).toMatchObject({ openWorldHint: true });
+});
+
+it('describes unknown as a METAR output only', () => {
+  expect(aviationGetMetar.input.safeParse({ bbox, flight_category: ['unknown'] }).success).toBe(
+    false,
+  );
+  expect(z.toJSONSchema(aviationGetMetar.output).properties?.observations).toMatchObject({
+    items: { properties: { flight_category: { description: expect.stringContaining('unknown') } } },
+  });
+});
+
+it.each([
+  ['station_not_found', aviationFindStations],
+  ['no_stations_found', aviationGetMetar],
+  ['no_taf_available', aviationGetTaf],
+] as const)('scopes %s misses to queried IDs', (reason, tool) => {
+  expect(tool.errors).toContainEqual(
+    expect.objectContaining({ reason, when: expect.stringContaining('queried') }),
+  );
+});
 
 /**
  * One row per tool: the exact root parameter names the docs may name, and a
@@ -95,6 +153,20 @@ const tools = [
       limit: 25,
       offset: 1,
       as_of: '2026-11-10T00:00:00Z',
+    },
+  },
+  {
+    name: 'aviation_get_airmets',
+    def: aviationGetAirmets,
+    keys: ['as_of', 'bbox', 'forecast_hour', 'hazard', 'limit', 'offset', 'product'],
+    full: {
+      product: 'all',
+      forecast_hour: 6,
+      as_of: '2026-11-10T00:00:00Z',
+      hazard: 'ICING',
+      bbox,
+      limit: 25,
+      offset: 1,
     },
   },
   {

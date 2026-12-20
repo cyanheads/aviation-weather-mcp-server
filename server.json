@@ -44,7 +44,7 @@
         },
         {
           "name": "AWC_CLAMP_LIMITS",
-          "description": "Clamp oversized result limits. Set to false to reject them.",
+          "description": "Clamp row limits and defer excess station IDs. Set false for strict limits.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -118,7 +118,7 @@
         },
         {
           "name": "AWC_CLAMP_LIMITS",
-          "description": "Clamp oversized result limits. Set to false to reject them.",
+          "description": "Clamp row limits and defer excess station IDs. Set false for strict limits.",
           "format": "string",
           "isRequired": false,
           "default": "true"

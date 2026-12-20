@@ -955,10 +955,21 @@ describe('aviationGetMetar partial-batch disclosure', () => {
     expect(aviationGetMetar.input.safeParse({ station_ids: [], hours: 1 }).success).toBe(false);
   });
 
-  it('rejects a batch past the 10-station cap', () => {
-    const ids = Array.from({ length: 11 }, (_, i) => `KZZ${String.fromCharCode(65 + i)}`);
-
-    expect(aviationGetMetar.input.safeParse({ station_ids: ids, hours: 1 }).success).toBe(false);
+  it('combines named METAR row-cap guidance with station deferrals', async () => {
+    const ids = Array.from({ length: 11 }, (_, i) => `K00${String.fromCharCode(65 + i)}`);
+    mockFetchMetar.mockResolvedValue(Array(400).fill({ ...ksea, station_id: 'K00A' }));
+    const result = await runToolContract(aviationGetMetar, { station_ids: ids });
+    expect(result.structuredContent).toMatchObject({
+      requested: ids,
+      missing: ids.slice(1, 10),
+      unprocessed: ['K00K'],
+      partial: true,
+      truncated: true,
+      upstreamRows: 400,
+      shown: 1,
+      notice: expect.stringMatching(/400-observation.*Retry/),
+    });
+    expect(JSON.stringify(result.content)).toMatch(/400-observation.*Retry/);
   });
 
   it('leaves the observations payload and its rendering untouched', async () => {
@@ -1786,6 +1797,60 @@ async function surveyContract(drawn: NormalizedMetar[], input: Record<string, un
 // ---------------------------------------------------------------------------
 
 describe('aviationGetMetar size notice', () => {
+  for (const selector of [{ state: 'ak' }, { bbox: surveyBox }]) {
+    const state = 'state' in selector;
+    it.each([
+      [0, 2],
+      [1, 2],
+      [0, 400],
+      [1, 400],
+    ])(
+      `names the survey for ${Object.keys(selector)} with %i IFR stations of %i`,
+      async (count, total) => {
+        mockFetchMetar.mockResolvedValue(stationsDraw(total, (i) => (i < count ? 'IFR' : 'VFR')));
+        const result = await runToolContract(aviationGetMetar, {
+          ...selector,
+          flight_category: ['IFR'],
+          limit: 5,
+        });
+        const phrase =
+          total === 400
+            ? 'inside the capped draw'
+            : state
+              ? "AWC's AK state survey"
+              : 'surveyed in the box';
+        expect(result.structuredContent).toMatchObject({
+          shown: Math.min(count, 5),
+          surveyed: total,
+          notice: expect.stringContaining(phrase),
+        });
+        expect(JSON.stringify(result.content)).toContain(phrase);
+      },
+    );
+    it.each([
+      [40, undefined],
+      [41, undefined],
+      [40, 41],
+      [41, 41],
+    ] as const)(
+      `checks ${Object.keys(selector)} size guidance at %i with limit %s`,
+      async (count, limit) => {
+        mockFetchMetar.mockResolvedValue(stationsDraw(count));
+        const result = await runToolContract(aviationGetMetar, { ...selector, limit });
+        expect(result.structuredContent).toMatchObject({ shown: count });
+        if (count === 41 && !limit) {
+          const phrase = state ? 'switch from state to bbox' : 'a smaller bbox';
+          expect(result.structuredContent).toMatchObject({
+            notice: expect.stringContaining(phrase),
+          });
+          expect(JSON.stringify(result.content)).toContain(phrase);
+        } else {
+          expect(result.structuredContent).not.toHaveProperty('notice');
+          expect(JSON.stringify(result.content)).not.toContain('no limit was set');
+        }
+      },
+    );
+  }
   /** The station count above which a survey that set no limit is told about it. */
   const THRESHOLD = 40;
 

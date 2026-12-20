@@ -851,7 +851,7 @@ describe('aviationPreflightBrief', () => {
       expect(lines).toHaveLength(2);
       expect(stationsOn(lines[0]!)).toEqual(icaos(5).slice(0, 4));
       expect(stationsOn(lines[1]!)).toEqual(icaos(5).slice(4));
-      expect(text).toContain('`aviation_get_taf` accepts at most 4 stations per call');
+      expect(text).toContain('`aviation_get_taf` processes at most 4 stations per call');
     });
 
     it('keeps a single METAR call at the 10-station limit', async () => {
@@ -879,7 +879,7 @@ describe('aviationPreflightBrief', () => {
       expect(lines).toHaveLength(2);
       expect(stationsOn(lines[0]!)).toEqual(icaos(11).slice(0, 10));
       expect(stationsOn(lines[1]!)).toEqual(icaos(11).slice(10));
-      expect(text).toContain('`aviation_get_metar` accepts at most 10 stations per call');
+      expect(text).toContain('`aviation_get_metar` processes at most 10 stations per call');
     });
 
     it('covers every station exactly once across both tools when chunking', async () => {

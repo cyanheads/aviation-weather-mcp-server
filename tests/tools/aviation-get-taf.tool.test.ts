@@ -961,11 +961,36 @@ describe('aviationGetTaf partial-batch disclosure', () => {
     expect(aviationGetTaf.input.safeParse({ station_ids: [] }).success).toBe(false);
   });
 
-  it('rejects a batch past the 4-station cap', () => {
-    expect(
-      aviationGetTaf.input.safeParse({ station_ids: ['KSEA', 'KPDX', 'KLAX', 'KJFK', 'KBOS'] })
-        .success,
-    ).toBe(false);
+  it('keeps repeated misses and the original in-cap query order', async () => {
+    mockFetchTaf.mockResolvedValue([kseaTaf]);
+    const result = await runToolContract(aviationGetTaf, {
+      station_ids: ['ksea', 'KSEA', 'KZZZ', 'kzzz'],
+    });
+    expect(mockFetchTaf).toHaveBeenCalledWith(['KSEA', 'KSEA', 'KZZZ', 'KZZZ'], expect.anything());
+    expect(result.structuredContent).toMatchObject({
+      requested: ['KSEA', 'KSEA', 'KZZZ', 'KZZZ'],
+      missing: ['KZZZ', 'KZZZ'],
+      partial: true,
+    });
+    expect(result.structuredContent).not.toHaveProperty('unprocessed');
+  });
+
+  it('defers distinct TAF IDs in order and keeps the full uppercase request', async () => {
+    const ids = ['KSEA', 'KPDX', 'KLAX', 'KJFK'];
+    mockFetchTaf.mockResolvedValue(ids.map((station_id) => ({ ...kseaTaf, station_id })));
+    const result = await runToolContract(aviationGetTaf, {
+      station_ids: ['ksea', ...ids, 'kbos', 'KBOS', 'KSEA', 'KORD'],
+    });
+    expect(mockFetchTaf).toHaveBeenCalledWith(ids, expect.anything());
+    expect(result.structuredContent).toMatchObject({
+      requested: ['KSEA', ...ids, 'KBOS', 'KBOS', 'KSEA', 'KORD'],
+      returned: ids,
+      unprocessed: ['KBOS', 'KORD'],
+      partial: true,
+      notice: expect.stringContaining('Retry'),
+    });
+    expect(result.structuredContent).not.toHaveProperty('missing');
+    expect(JSON.stringify(result.content)).toContain('**Unprocessed:** KBOS, KORD');
   });
 
   it('renders a deep period on a second station, not just the first of each', async () => {

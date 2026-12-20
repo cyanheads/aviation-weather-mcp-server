@@ -10,11 +10,7 @@
 import { prompt, z } from '@cyanheads/mcp-ts-core';
 import { routeWeatherBoxes } from '@/mcp-server/prompts/route-weather-boxes.js';
 
-/** Stations `aviation_get_metar` accepts per call — its own `station_ids` bound. */
-const METAR_STATIONS_PER_CALL = 10;
-
-/** Stations `aviation_get_taf` accepts per call — its own `station_ids` bound. */
-const TAF_STATIONS_PER_CALL = 4;
+import { stationCapacities } from '@/mcp-server/tools/station-batch.js';
 
 /**
  * Half-width of the PIREP altitude band derived from a cruise altitude, in feet.
@@ -28,8 +24,7 @@ const CRUISE_BAND_HALF_WIDTH_FT = 3000;
 
 /**
  * The band `aviation_get_pireps` accepts, in feet MSL — its `altitude_min_ft`
- * and `altitude_max_ft` bounds, mirrored here as `METAR_STATIONS_PER_CALL` and
- * `TAF_STATIONS_PER_CALL` mirror those tools' own limits.
+ * and `altitude_max_ft` bounds.
  *
  * A derived band outside it is a call that tool rejects at the schema, so the
  * briefing would instruct a step the model cannot complete. The prompt test
@@ -161,21 +156,20 @@ function chunk(items: string[], size: number): string[][] {
 }
 
 /**
- * The call instruction for a station-batch tool, split across as many calls as
- * the tool's own `station_ids` bound requires.
- *
- * A route with three alternates is already five stations, which exceeds
- * `aviation_get_taf`'s limit of four — so an unchunked instruction walks the
- * model into a schema rejection partway through a brief.
+ * Keep every airport in the briefing, even when a single call would defer some.
  */
-function stationCallBlock(toolName: string, stations: string[], perCall: number): string {
+function stationCallBlock(
+  toolName: 'aviation_get_metar' | 'aviation_get_taf',
+  stations: string[],
+): string {
+  const perCall = stationCapacities[toolName];
   if (stations.length <= perCall) return `Call \`${toolName}\` for: ${stations.join(', ')}`;
 
   const chunks = chunk(stations, perCall);
   const calls = chunks
     .map((stationIds) => `   - Call \`${toolName}\` for: ${stationIds.join(', ')}`)
     .join('\n');
-  return `\`${toolName}\` accepts at most ${perCall} stations per call, so split the ${stations.length} airports across ${chunks.length} calls:\n${calls}`;
+  return `\`${toolName}\` processes at most ${perCall} stations per call, so split the ${stations.length} airports across ${chunks.length} calls:\n${calls}`;
 }
 
 export const aviationPreflightBrief = prompt('aviation_preflight_brief', {
@@ -364,11 +358,11 @@ ${header}
 
 Follow this sequence:
 
-1. **Current conditions (METARs)** — ${stationCallBlock('aviation_get_metar', allIcaos, METAR_STATIONS_PER_CALL)}
+1. **Current conditions (METARs)** — ${stationCallBlock('aviation_get_metar', allIcaos)}
    - Report flight category (VFR/MVFR/IFR/LIFR) for each station
    - Note ceiling, visibility, wind, and altimeter
 
-2. **Forecasts (TAFs)** — ${stationCallBlock('aviation_get_taf', allIcaos, TAF_STATIONS_PER_CALL)}
+2. **Forecasts (TAFs)** — ${stationCallBlock('aviation_get_taf', allIcaos)}
    - ${tafTimingLine}
    - Identify any forecast deterioration or improvement during the planned flight window
    - Flag TEMPO/BECMG/PROB groups that could affect operations
