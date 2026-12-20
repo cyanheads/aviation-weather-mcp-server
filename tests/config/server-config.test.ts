@@ -2,16 +2,25 @@
  * @fileoverview Environment-file configuration before tool schema emission.
  * @module tests/config/server-config
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseConfig } from '@cyanheads/mcp-ts-core/config';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let directory: string;
 const loadEnvFile = process.loadEnvFile.bind(process);
 
+function startup(): unknown {
+  const probe = fileURLToPath(new URL('./env-probe.mjs', import.meta.url));
+  return JSON.parse(
+    execFileSync('node', [probe], { cwd: directory, encoding: 'utf8', timeout: 5000 }),
+  );
+}
+
 beforeEach(() => {
-  vi.resetModules();
   directory = mkdtempSync(join(tmpdir(), 'aviation-config-test-'));
   for (const key of ['AWC_BASE_URL', 'AWC_TIMEOUT_MS', 'AWC_CLAMP_LIMITS'])
     vi.stubEnv(key, undefined);
@@ -40,31 +49,26 @@ describe('server environment file', () => {
       awcTimeoutMs: 2345,
     });
     expect(aviationFindStations.input.safeParse({ state: 'WA', limit: 401 }).success).toBe(false);
+    parseConfig();
     expect(loader).toHaveBeenCalledOnce();
   });
 
-  it('preserves exported values over environment-file values', async () => {
+  it('preserves exported values over environment-file values', () => {
     const file = join(directory, '.env');
     writeFileSync(file, 'AWC_CLAMP_LIMITS=false\n');
     vi.stubEnv('AWC_CLAMP_LIMITS', 'true');
-    vi.spyOn(process, 'loadEnvFile').mockImplementation(() => loadEnvFile(file));
-    const { getServerConfig } = await import('@/config/server-config.js');
-    expect(getServerConfig().awcClampLimits).toBe(true);
+    expect(startup()).toMatchObject({ settings: { awcClampLimits: true }, reads: 1 });
   });
 
-  it('accepts an absent file but preserves other read failures', async () => {
-    const loader = vi
-      .spyOn(process, 'loadEnvFile')
-      .mockImplementation(() => loadEnvFile(join(directory, 'missing')));
-    const { getServerConfig } = await import('@/config/server-config.js');
-    expect(getServerConfig().awcClampLimits).toBe(true);
-    expect(loader).toHaveBeenCalledOnce();
-    vi.resetModules();
-    const cause = Object.assign(new Error('Unreadable environment file'), { code: 'EACCES' });
-    loader.mockImplementation(() => {
-      throw cause;
+  it('accepts an absent file', () => {
+    expect(startup()).toMatchObject({ settings: { awcClampLimits: true }, reads: 1 });
+  });
+
+  it('defers read failures to framework startup with their cause', () => {
+    mkdirSync(join(directory, '.env'));
+    expect(startup()).toEqual({
+      startupError: 'Failed to load .env from the working directory.',
+      cause: expect.any(String),
     });
-    const fresh = await import('@/config/server-config.js');
-    expect(() => fresh.getServerConfig()).toThrow(expect.objectContaining({ cause }));
   });
 });
