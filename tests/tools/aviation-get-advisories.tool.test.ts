@@ -142,6 +142,12 @@ describe('aviationGetAdvisories', () => {
         .join('\n');
       expect(rendered).toContain(as_of);
       expect(rendered).not.toContain('currently available draw');
+      if (nextOffset !== undefined) {
+        expect(rendered).toContain(`Repeat the same search and as_of with offset: ${nextOffset}`);
+      } else {
+        expect(rendered).not.toContain('Offset and limit returned');
+        expect(rendered).toContain('**truncated:** false');
+      }
       for (const id of ids) expect(rendered).toContain(`## SIGMET: ${id}`);
     }
     expect(mockFetchAdvisories.mock.calls.map(([params]) => params)).toEqual(
@@ -508,6 +514,50 @@ describe('aviationGetAdvisories zero-draw disclosure', () => {
     mockDraw([sparseSigmet, sigmet]);
     const result = await runToolContract(aviationGetAdvisories, {});
     expect(result.structuredContent).toMatchObject({ advisories: [sparseSigmet, sigmet] });
+    expect(result.structuredContent).not.toHaveProperty('truncated');
+    expect(result.structuredContent).not.toHaveProperty('total');
+    expect(result.structuredContent).not.toHaveProperty('nextOffset');
+  });
+
+  it('discloses continuation on both surfaces while later matches exist', async () => {
+    mockDraw([sigmet, sparseSigmet]);
+    const result = await runToolContract(aviationGetAdvisories, { limit: 1 });
+    expect(result.structuredContent).toMatchObject({
+      total: 2,
+      returned: 1,
+      nextOffset: 1,
+      truncated: true,
+      notice: expect.stringContaining('Offset and limit returned 1 of 2'),
+    });
+    const text = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    expect(text).toContain('**truncated:** true');
+    expect(text).toContain('Offset and limit returned 1 of 2');
+  });
+
+  it.each([
+    [{ offset: 1 }, 1],
+    [{ offset: 1, limit: 5 }, 1],
+    [{ offset: 2, limit: 1 }, 0],
+    [{ offset: 9999 }, 0],
+  ] as const)('reports no further matches at %j', async (input, returned) => {
+    mockDraw([sigmet, sparseSigmet]);
+    const result = await runToolContract(aviationGetAdvisories, input);
+    expect(result.structuredContent).toMatchObject({ total: 2, returned, truncated: false });
+    expect(result.structuredContent).not.toHaveProperty('nextOffset');
+    const text = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    expect(text).toContain('**truncated:** false');
+    expect(text).not.toContain('Offset and limit returned');
+    if (returned === 0) {
+      const notice = 'The offset is past the last match in the available draw.';
+      expect(result.structuredContent).toHaveProperty('notice', notice);
+      expect(text).toContain(notice);
+    } else {
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    }
   });
 
   it('pages selected advisories in a stable order through the contract', async () => {

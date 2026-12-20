@@ -349,7 +349,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       .boolean()
       .optional()
       .describe(
-        'With explicit paging: whether the response omitted matches from the available draw. Check partial separately to gauge source coverage.',
+        'With explicit paging: whether matches remain after this page. Check partial separately to gauge source coverage.',
       ),
     nextOffset: z
       .number()
@@ -542,18 +542,17 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       if (paging) {
         const total = selected.length;
         const returned = advisories.length;
-        ctx.enrich({ total, returned, truncated: total > returned });
-        if (total > returned)
-          notices.push(
-            `Offset and limit returned ${returned} of ${total} available matches starting at offset ${input.offset ?? 0}.`,
-          );
+        ctx.enrich({ total, returned, truncated: nextOffset !== undefined });
         if (nextOffset !== undefined) {
           ctx.enrich({ nextOffset });
           notices.push(
+            `Offset and limit returned ${returned} of ${total} available matches starting at offset ${input.offset ?? 0}.`,
             asOf === undefined
               ? continuationNotice(nextOffset)
               : `Repeat the same search and as_of with offset: ${nextOffset} to continue. Each page re-queries AWC for that anchor. Paging cannot recover rows withheld by AWC.`,
           );
+        } else if (total > 0 && returned === 0) {
+          notices.push('The offset is past the last match in the available draw.');
         }
       }
       if (notices.length) ctx.enrich.notice(notices.join(' '));

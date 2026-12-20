@@ -964,8 +964,10 @@ describe('advisory product contracts', () => {
     expect(last.structuredContent).toMatchObject({
       total: 3,
       returned: 1,
+      truncated: false,
       advisories: [{ series_id: 'Z' }],
     });
+    expect(textOf(last)).not.toContain('Offset and limit returned');
     expect(last.structuredContent).not.toHaveProperty('nextOffset');
     const full = await runToolContract(aviationGetAdvisories, {
       advisory_type: 'sigmet',
