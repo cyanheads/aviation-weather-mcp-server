@@ -14,7 +14,8 @@ export const HistoryAnchorSchema = z
     'Historical UTC reference as YYYY-MM-DDTHH:mm:ssZ or YYYY-MM-DDTHH:mm:ss.sssZ. AWC retains up to the previous 30 days. Omit to use the current time.',
   );
 
-const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+/** Rolling AWC query limit, in milliseconds. */
+export const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Validates the rolling time range and returns the encoded AWC query suffix. */
 export function historyQuery(asOf: string | undefined): string {

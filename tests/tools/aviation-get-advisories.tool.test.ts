@@ -55,6 +55,7 @@ const sigmet: NormalizedAdvisory = {
   valid_to: '2026-01-15T22:00:00.000Z',
   altitude_low_ft: 5000,
   altitude_high_ft: 25000,
+  altitude_high_open: false,
   movement: { direction_deg: 270, speed_kt: 20 },
   polygon: [
     { lat: 42.0, lon: -90.0 },
@@ -87,6 +88,7 @@ const sparseSigmet: NormalizedAdvisory = {
   valid_to: '2026-01-15T22:00:00.000Z',
   altitude_low_ft: null,
   altitude_high_ft: null,
+  altitude_high_open: false,
   movement: null,
   polygon: [
     { lat: 37.0, lon: -122.0 },
@@ -101,6 +103,32 @@ const sparseSigmet: NormalizedAdvisory = {
 // ---------------------------------------------------------------------------
 
 describe('aviationGetAdvisories', () => {
+  it('puts advisory paging guidance last and names only available filters', async () => {
+    mockFetchAdvisories.mockImplementation(async (params) => {
+      params.onSummary?.({ coverage: [], partial: true, drawn: 12, matched: 12, unlocated: 0 });
+      return Array.from({ length: 12 }, () => sigmet);
+    });
+    const result = await runToolContract(aviationGetAdvisories, { offset: 1, altitude_ft: 0 });
+    expect(result.structuredContent).toMatchObject({
+      returned: 11,
+      notice: expect.stringMatching(
+        /Coverage is partial.*11 advisories.*limit.*offset.*advisory_type.*hazard.*bbox/,
+      ),
+    });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.not.stringContaining('altitude_ft'),
+    });
+    expect(JSON.stringify(result.content)).toContain('11 advisories');
+    for (const input of [{ offset: 2 }, { limit: 12 }]) {
+      const control = await runToolContract(aviationGetAdvisories, input);
+      expect(control.structuredContent).toMatchObject({
+        notice: expect.stringContaining('Coverage is partial'),
+      });
+      expect(control.structuredContent).toMatchObject({
+        notice: expect.not.stringContaining('To page'),
+      });
+    }
+  });
   it.each(['2026-02-30T12:00:00Z', '2026-12-04T10:00:00+00:00', '2026-12-04'])(
     'rejects invalid UTC anchor %s before fetching',
     async (as_of) => {

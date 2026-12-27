@@ -23,6 +23,21 @@ export interface GeographicBbox {
   minLon: number;
 }
 
+/** Enclose the requested area at AWC's six-decimal limit. Circle searches use a coarser candidate box before the exact distance check. */
+export function awcBbox(box: GeographicBbox, decimals: 4 | 6 = 6): string {
+  function outward(value: number, direction: -1 | 1) {
+    const nearest = Number(value.toFixed(decimals));
+    if ((nearest - value) * direction >= 0) return nearest;
+    return Number((nearest + direction / 10 ** decimals).toFixed(decimals));
+  }
+  return [
+    outward(box.minLat, -1),
+    outward(box.minLon, -1),
+    outward(box.maxLat, 1),
+    outward(box.maxLon, 1),
+  ].join(',');
+}
+
 /** Bounding-envelope intersection; consecutive vertices cross the date line by their shortest arc. */
 export function intersectsGeometryEnvelope(
   bbox: GeographicBbox,

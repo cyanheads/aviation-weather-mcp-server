@@ -21,6 +21,7 @@ const advisory: NormalizedAdvisory = {
   valid_to: null,
   altitude_low_ft: null,
   altitude_high_ft: null,
+  altitude_high_open: false,
   movement: null,
   polygon: null,
   geometry: null,
@@ -74,7 +75,7 @@ describe('advisory linear work bounds', () => {
             ? '`'.repeat(size)
             : shape === 'lines'
               ? '  \r\n'.repeat(size / 4)
-              : '1'.repeat(size) + '\ny';
+              : `${'1'.repeat(size)}\ny`;
         const input = { advisories: [{ ...advisory, raw_text: raw }] };
         aviationGetAdvisories.format!(input);
         const before = process.threadCpuUsage();

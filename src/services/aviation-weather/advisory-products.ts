@@ -122,7 +122,7 @@ function cancelledCwa(raw: Record<string, unknown>): boolean {
 }
 
 /** Recognize an unquoted standalone motion token without matching substrings or quoted text. */
-function explicitlyStationary(bulletin: string | null): boolean {
+function hasMotionToken(bulletin: string | null, token: 'STNR' | 'MOV'): boolean {
   if (bulletin === null) return false;
   let quote: string | null = null;
   for (let index = 0; index < bulletin.length; index++) {
@@ -133,13 +133,41 @@ function explicitlyStationary(bulletin: string | null): boolean {
     }
     if (
       quote === null &&
-      bulletin.startsWith('STNR', index) &&
+      bulletin.startsWith(token, index) &&
       (index === 0 || /\s/.test(bulletin.charAt(index - 1))) &&
-      (index + 4 === bulletin.length || /[\s.=]/.test(bulletin.charAt(index + 4)))
+      (index + token.length === bulletin.length ||
+        /[\s.=]/.test(bulletin.charAt(index + token.length)))
     )
       return true;
   }
   return false;
+}
+
+/** AWC can put both an open storm top and a turbulence floor in its top field. */
+function altitudeBounds(raw: Record<string, unknown>, domestic: boolean, bulletin: string | null) {
+  let low = domestic ? (number(raw.altitudeLow1) ?? number(raw.altitudeLow2)) : number(raw.base);
+  let high = domestic ? (number(raw.altitudeHi1) ?? number(raw.altitudeHi2)) : number(raw.top);
+  let open = false;
+  if (bulletin && high !== null) {
+    for (const match of bulletin.matchAll(/\b(?:(TOPS?)\s+)?ABV\s+FL\s*(\d{3})\b/gi)) {
+      if (Number(match[2]) * 100 !== high) continue;
+      if (match[1] || raw.hazard === 'TS' || raw.hazard === 'CONVECTIVE') {
+        open = true;
+      } else if (low === null && (raw.hazard === 'TURB' || raw.hazard === 'MTW')) {
+        low = high;
+        high = null;
+      }
+      break;
+    }
+  }
+  return { altitude_low_ft: low, altitude_high_ft: high, altitude_high_open: open };
+}
+
+/** Preserve uncertain CWA intervals. A known one-sided SIGMET bound can still rule out the band. */
+function overlapsBand(row: NormalizedAdvisory, low: number, high: number): boolean {
+  const { altitude_low_ft: base, altitude_high_ft: top } = row;
+  if (row.source === 'cwa' && (base === null || top === null)) return true;
+  return (base === null || base <= high) && (top === null || row.altitude_high_open || top >= low);
 }
 
 function normalize(source: AdvisorySource, raw: Record<string, unknown>): NormalizedAdvisory {
@@ -159,10 +187,16 @@ function normalize(source: AdvisorySource, raw: Record<string, unknown>): Normal
   const rawText = text(
     domestic ? raw.rawAirSigmet : source === 'cwa' ? raw.rawText : raw.rawSigmet,
   );
+  const missingMovement =
+    domestic &&
+    direction === 180 &&
+    speed === 0 &&
+    rawText !== null &&
+    !hasMotionToken(rawText, 'MOV');
   const stationary =
     source !== 'isigmet'
       ? null
-      : explicitlyStationary(rawText)
+      : hasMotionToken(rawText, 'STNR')
         ? true
         : directionText !== null && directionText !== '-' && speed !== null && speed > 0
           ? false
@@ -179,17 +213,13 @@ function normalize(source: AdvisorySource, raw: Record<string, unknown>): Normal
     severity: domestic ? number(raw.severity) : null,
     valid_from: timestamp(raw.validTimeFrom),
     valid_to: timestamp(raw.validTimeTo),
-    altitude_low_ft: domestic
-      ? (number(raw.altitudeLow1) ?? number(raw.altitudeLow2))
-      : number(raw.base),
-    altitude_high_ft: domestic
-      ? (number(raw.altitudeHi1) ?? number(raw.altitudeHi2))
-      : number(raw.top),
+    ...altitudeBounds(raw, domestic, rawText),
     fir_id: text(raw.firId),
     fir_name: text(raw.firName),
     qualifier: text(raw.qualifier),
     movement:
-      direction !== null || speed !== null || directionText !== null || stationary === true
+      !missingMovement &&
+      (direction !== null || speed !== null || directionText !== null || stationary === true)
         ? {
             direction_deg: direction,
             speed_kt: speed,
@@ -255,7 +285,7 @@ export async function fetchAdvisoryProducts(
         ? (product.hazards as Partial<Record<AdvisoryHazard, string>>)[params.hazard]
         : undefined;
       const raw = await fetchJson(
-        `${baseUrl}/${product.endpoint}?format=json${token ? `&hazard=${token}` : ''}${level !== undefined && source !== 'cwa' ? `&level=${level}` : ''}${date}`,
+        `${baseUrl}/${product.endpoint}?format=json${token ? `&hazard=${token}` : ''}${date}`,
         context,
       );
       if (!Array.isArray(raw)) throw new Error('unreadable advisory array');
@@ -266,19 +296,18 @@ export async function fetchAdvisoryProducts(
         .map((row) => normalize(source, row))
         .filter((row) =>
           Object.entries(row).some(
-            ([key, value]) => key !== 'source' && key !== 'advisory_type' && value !== null,
+            ([key, value]) =>
+              key !== 'source' &&
+              key !== 'advisory_type' &&
+              key !== 'altitude_high_open' &&
+              value !== null,
           ),
         );
-      const selected =
-        source === 'cwa' && altitudeSelection
-          ? advisories.filter(
-              (row) =>
-                row.altitude_low_ft === null ||
-                row.altitude_high_ft === null ||
-                (row.altitude_low_ft <= altitudeSelection.band_high_ft &&
-                  row.altitude_high_ft >= altitudeSelection.band_low_ft),
-            )
-          : advisories;
+      const selected = altitudeSelection
+        ? advisories.filter((row) =>
+            overlapsBand(row, altitudeSelection.band_low_ft, altitudeSelection.band_high_ft),
+          )
+        : advisories;
       return {
         source,
         advisories: selected,
@@ -335,7 +364,7 @@ export async function fetchAdvisoryProducts(
       coverage.push({
         source,
         status: 'ok',
-        altitude_filter: altitudeSelection ? (source === 'cwa' ? 'client' : 'upstream') : null,
+        altitude_filter: altitudeSelection ? 'client' : null,
         altitude_unknown: altitudeSelection
           ? advisories.filter(
               (row) => row.altitude_low_ft === null || row.altitude_high_ft === null,

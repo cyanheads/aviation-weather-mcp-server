@@ -58,7 +58,13 @@ it('resolves aliases after stationinfo returns 204 and discloses the matching fi
   vi.mocked(fetchWithTimeout).mockImplementation(async (url) => {
     if (String(url).includes('/stationinfo?')) return new Response(null, { status: 204 });
     if (String(url).includes('/data/cache/')) return new Response(gzipSync(JSON.stringify([raw])));
-    return new Response(JSON.stringify([{ icaoId: 'KSEA', magdec: '16E' }]));
+    return Response.json([
+      {
+        icaoId: 'KSEA',
+        magdec: '16E',
+        runways: [{ id: '16C/34C', dimension: '9426x150', surface: 'C', alignment: 180 }],
+      },
+    ]);
   });
   initAviationWeatherService({} as AppConfig, {} as StorageService);
   const result = await runToolContract(aviationFindStations, { station_ids: ['sea', 'SEA'] });
@@ -69,6 +75,9 @@ it('resolves aliases after stationinfo returns 204 and discloses the matching fi
         icao_id: 'KSEA',
         alias_matches: [{ code: 'sea', fields: ['iataId', 'faaId'] }],
         magnetic_declination: { source: '16E', degrees: 16 },
+        runways: [
+          { id: '16C/34C', length_ft: 9426, width_ft: 150, surface: 'C', alignment_deg: 180 },
+        ],
       },
     ],
     requested: ['sea', 'SEA'],
@@ -76,6 +85,10 @@ it('resolves aliases after stationinfo returns 204 and discloses the matching fi
     partial: false,
   });
   expect(result.content[0]).toMatchObject({ text: expect.stringContaining('sea (iataId, faaId)') });
+  expect(JSON.stringify(result.content)).toContain(
+    '16C/34C | 9426 × 150 ft | surface C | alignment 180°',
+  );
+  expect(JSON.stringify(result.content)).toContain('north reference unknown');
   expect(result.content[1]).toMatchObject({ text: expect.stringContaining('**Resolved:** sea') });
   expect(fetchWithTimeout).toHaveBeenCalledTimes(3);
 });
@@ -313,6 +326,19 @@ it('characterizes base station coordinates and elevation independently of airpor
     await service().fetchStations({ stationIds: ['KSEA'] }, createMockContext()),
   ).toMatchObject([{ lat: 47.44467, lon: -122.31442, elevation_ft: 433 }]);
 });
+it('keeps the registry location when the airport has no coordinates or known variation', async () => {
+  vi.mocked(fetchWithTimeout)
+    .mockResolvedValueOnce(Response.json([{ ...raw, id: 'NZCH', icaoId: 'NZCH', lat: 0, lon: 0 }]))
+    .mockResolvedValueOnce(Response.json([{ icaoId: 'NZCH', lat: null, lon: null, magdec: '--' }]));
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  const result = await runToolContract(aviationFindStations, { station_ids: ['nzch', 'NZCH'] });
+  expect(result.structuredContent).toMatchObject({
+    returned: ['nzch'],
+    stations: [{ lat: 0, lon: 0, magnetic_declination: { source: '--', degrees: null } }],
+  });
+  expect(JSON.stringify(result.content)).toContain('unknown degrees; source: --');
+  expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+});
 it('joins published signed variation without replacing station coordinates', async () => {
   vi.mocked(fetchWithTimeout).mockImplementation(
     async (url) =>
@@ -350,6 +376,139 @@ it('joins captured airport records in one resolved-ICAO batch and preserves nona
     'ids=KSEA%2CKJFK%2CEGLL',
   );
 });
+it.each([true, false])(
+  'joins one airport record per ID with FAA first in input = %s',
+  async (faaFirst) => {
+    const faa = {
+      icaoId: 'CYYZ',
+      source: 'FAA',
+      magdec: '10W',
+      runways: [{ id: '15R/33L', dimension: '9088x200', surface: 'A', alignment: 147 }],
+    };
+    const intl = {
+      icaoId: 'cyyz',
+      source: 'Intl',
+      magdec: '--',
+      runways: [{ id: '15R/33L', dimension: '9088x200', surface: 'A', alignment: 157 }],
+    };
+    const ids = ['CYYZ', 'NZCH', 'K0S9', 'CYVR', 'KSEA', 'EGLL', 'CYOW'];
+    vi.mocked(fetchWithTimeout)
+      .mockResolvedValueOnce(Response.json(ids.map((id) => ({ ...raw, id, icaoId: id }))))
+      .mockResolvedValueOnce(
+        Response.json([
+          ...(faaFirst ? [faa, intl] : [intl, faa]),
+          {
+            icaoId: 'NZCH',
+            source: 'Intl',
+            magdec: '--',
+            runways: [{ id: '02/20', dimension: '10787x148', surface: 'H', alignment: 16 }],
+          },
+          { icaoId: 'NZCH', source: 'Intl', magdec: '0', runways: [] },
+          {
+            icaoId: 'K0S9',
+            runways: [{ id: 'H1', dimension: '65x65', surface: 'A', alignment: null }],
+          },
+          {
+            icaoId: 'CYVR',
+            runways: [{ id: '13/31', dimension: '7300x200', surface: 'A', alignment: null }],
+          },
+          { icaoId: 'KSEA', runways: [] },
+          {
+            icaoId: 'CYOW',
+            source: 'Intl',
+            magdec: '14W',
+            runways: [{ id: '14/32', dimension: '10005x200', surface: 'A', alignment: 140 }],
+          },
+          {
+            icaoId: 'CYOW',
+            source: 'FAA',
+            magdec: '-',
+            runways: [{ id: '14/32', dimension: '10000x200', surface: 'A', alignment: null }],
+          },
+        ]),
+      );
+    initAviationWeatherService({} as AppConfig, {} as StorageService);
+    const result = await runToolContract(aviationFindStations, { station_ids: ids });
+    expect(result.structuredContent).toMatchObject({
+      stations: [
+        {
+          magnetic_declination: { degrees: -10 },
+          runways: [{ id: '15R/33L', alignment_deg: 147 }],
+        },
+        {
+          magnetic_declination: { source: '--', degrees: null },
+          runways: [{ id: '02/20', alignment_deg: 16 }],
+        },
+        { runways: [{ id: 'H1', length_ft: 65, width_ft: 65, alignment_deg: null }] },
+        { runways: [{ id: '13/31', length_ft: 7300, width_ft: 200, alignment_deg: null }] },
+        { runways: [] },
+        { runways: null },
+        {
+          magnetic_declination: { source: '-', degrees: null },
+          runways: [{ id: '14/32', length_ft: 10000, alignment_deg: null }],
+        },
+      ],
+      returned: ids,
+      partial: false,
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('alignment 147°');
+    expect(text).not.toContain('157°');
+    expect(text).toContain('02/20 | 10787 × 148 ft | surface H | alignment 16°');
+    expect(text).toContain('H1 | 65 × 65 ft | surface A | alignment unknown');
+    expect(text).toContain('13/31 | 7300 × 200 ft | surface A | alignment unknown');
+    expect(text).toContain('Runways:** none listed');
+    expect(text).toContain('Runways:** unknown');
+    expect(text).toContain('14/32 | 10000 × 200 ft | surface A | alignment unknown');
+    expect(text).not.toContain('14W');
+    expect(JSON.stringify(result.structuredContent)).not.toMatch(/heading_(true|magnetic)_deg/);
+  },
+);
+
+it('keeps usable runway fields independently of missing or unparseable dimensions', async () => {
+  vi.mocked(fetchWithTimeout)
+    .mockResolvedValueOnce(Response.json([raw]))
+    .mockResolvedValueOnce(
+      Response.json([
+        {
+          icaoId: 'KSEA',
+          magdec: '0',
+          runways: [
+            { id: 'H2', dimension: ' 0 X 40 ', alignment: 0, surface: 'H.080' },
+            { dimension: 'x80', surface: null },
+            { dimension: '120×--' },
+            { dimension: '125x50x75' },
+            { dimension: '9007199254740993x25' },
+            { dimension: null },
+            {},
+          ],
+        },
+      ]),
+    );
+  initAviationWeatherService({} as AppConfig, {} as StorageService);
+  const result = await runToolContract(aviationFindStations, { station_ids: ['KSEA'] });
+  expect(result.structuredContent).toMatchObject({
+    stations: [
+      {
+        magnetic_declination: { degrees: 0 },
+        runways: [
+          { id: 'H2', length_ft: 0, width_ft: 40, surface: 'H.080', alignment_deg: 0 },
+          { id: null, length_ft: null, width_ft: 80, surface: null, alignment_deg: null },
+          { length_ft: 120, width_ft: null },
+          { length_ft: null, width_ft: null },
+          { length_ft: null, width_ft: 25 },
+          { length_ft: null, width_ft: null },
+          { length_ft: null, width_ft: null },
+        ],
+      },
+    ],
+  });
+  const text = JSON.stringify(result.content);
+  expect(text).toContain('H2 | 0 × 40 ft | surface H.080 | alignment 0°');
+  expect(text).toContain('unknown × 80 ft | surface unknown | alignment unknown');
+  expect(text).toContain('120 × unknown ft');
+});
+
 it('bounds stationinfo retries by the total base deadline before enrichment', async () => {
   vi.useFakeTimers();
   vi.mocked(fetchWithTimeout).mockImplementation(
@@ -453,12 +612,15 @@ it('makes no airport request for state or bbox modes or nonairport identifiers',
       : new Response(JSON.stringify([{ ...raw, id: 'WASD2', icaoId: null }])),
   );
   const svc = service();
-  await svc.fetchStations({ state: 'WA' }, createMockContext());
-  await svc.fetchStations(
+  const state = await svc.fetchStations({ state: 'WA' }, createMockContext());
+  const bbox = await svc.fetchStations(
     { bbox: { minLat: 0, minLon: 0, maxLat: 1, maxLon: 1 } },
     createMockContext(),
   );
-  await svc.fetchStations({ stationIds: ['WASD2'] }, createMockContext());
+  const named = await svc.fetchStations({ stationIds: ['WASD2'] }, createMockContext());
+  for (const stations of [state, bbox, named]) {
+    expect(stations).toMatchObject([{ magnetic_declination: null, runways: null }]);
+  }
   expect(
     vi.mocked(fetchWithTimeout).mock.calls.every(([url]) => !String(url).includes('/airport?')),
   ).toBe(true);
@@ -471,13 +633,13 @@ it.each([204, 200])(
         ? new Response(status === 204 ? null : '[]', { status })
         : new Response(JSON.stringify([raw])),
     );
-    const onMagneticDeclinationUnavailable = vi.fn();
+    const onAirportUnavailable = vi.fn();
     const stations = await service().fetchStations(
-      { stationIds: ['KSEA'], onMagneticDeclinationUnavailable },
+      { stationIds: ['KSEA'], onAirportUnavailable },
       createMockContext(),
     );
-    expect(stations).toMatchObject([{ magnetic_declination: null }]);
-    expect(onMagneticDeclinationUnavailable).not.toHaveBeenCalled();
+    expect(stations).toMatchObject([{ magnetic_declination: null, runways: null }]);
+    expect(onAirportUnavailable).not.toHaveBeenCalled();
   },
 );
 it('discloses failed supplementary lookup on both surfaces alongside missing identifiers', async () => {
@@ -496,6 +658,11 @@ it('discloses failed supplementary lookup on both surfaces alongside missing ide
   });
   const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
   expect(text).toContain('supplementary');
+  expect(text).toContain('magnetic variation and runways');
+  expect(result.structuredContent).toMatchObject({
+    stations: [{ runways: null }],
+    notice: expect.stringContaining('magnetic variation and runways'),
+  });
   expect(text).toContain('ZZZZ');
 });
 it.each(['rate-limit', 'node-body', 'bun-body'] as const)(
@@ -561,7 +728,7 @@ it('bounds a hanging supplementary request to a three-second signal', async () =
   });
   const unavailable = vi.fn();
   const pending = service().fetchStations(
-    { stationIds: ['KSEA'], onMagneticDeclinationUnavailable: unavailable },
+    { stationIds: ['KSEA'], onAirportUnavailable: unavailable },
     createMockContext(),
   );
   await started.promise;

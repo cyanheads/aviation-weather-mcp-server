@@ -68,6 +68,13 @@ export function pageResults<T>(
   return end < rows.length ? { rows: page, nextOffset: end } : { rows: page };
 }
 
+/** Suggest paging without imposing a default limit or promising a stable AWC snapshot. */
+export function pageSizeNotice(shown: number, unit: string, options: (string | false)[]): string {
+  const filters = options.filter(Boolean).join(', ');
+  const advice = filters ? ` To narrow the search, use ${filters}.` : '';
+  return `This page includes ${shown} ${unit}. To page through matches, set limit and offset. Each call reads AWC again and results may change.${advice}`;
+}
+
 /** Explain how to request the next page and what the new draw can cover. */
 export function continuationNotice(nextOffset: number): string {
   return `Repeat the same search with offset: ${nextOffset} to continue. Each call reads the currently available draw, which may have changed. Paging cannot recover rows withheld by AWC.`;

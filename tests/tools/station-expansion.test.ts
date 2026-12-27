@@ -2,6 +2,7 @@
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { expect, it, vi } from 'vitest';
 import { aviationFindStations } from '@/mcp-server/tools/definitions/aviation-find-stations.tool.js';
+import type { NormalizedStation } from '@/services/aviation-weather/types.js';
 
 const { fetchStations, add } = vi.hoisted(() => ({ fetchStations: vi.fn(), add: vi.fn() }));
 vi.mock('@cyanheads/mcp-ts-core/utils', async (importActual) => {
@@ -17,7 +18,7 @@ vi.mock('@cyanheads/mcp-ts-core/utils', async (importActual) => {
 vi.mock('@/services/aviation-weather/aviation-weather-service.js', () => ({
   getAviationWeatherService: () => ({ fetchStations }),
 }));
-const station = {
+const station: NormalizedStation = {
   id: 'KSEA',
   icao_id: 'KSEA',
   iata_id: 'SEA',
@@ -29,6 +30,7 @@ const station = {
   state: 'WA',
   country: 'US',
   data_types: [],
+  runways: null,
 };
 it('logs and counts one clamp only for distinct deferrals', async () => {
   const ctx = createMockContext({ errors: aviationFindStations.errors });

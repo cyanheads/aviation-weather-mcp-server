@@ -42,6 +42,7 @@ const ksea: NormalizedMetar = {
   metar_type: 'METAR',
   observed_at: '2026-01-15T18:53:00.000Z',
   wind: { direction_deg: 180, speed_kt: 10, gust_kt: null },
+  remarks_decoded: null,
   visibility_sm: '10+',
   ceiling_ft: null,
   ceiling_type: null,
@@ -123,6 +124,7 @@ const obscuredMetar: NormalizedMetar = {
   metar_type: 'SPECI',
   observed_at: '2026-08-13T10:18:00.000Z',
   wind: { direction_deg: 160, speed_kt: 4, gust_kt: null },
+  remarks_decoded: null,
   visibility_sm: '1/4',
   ceiling_ft: 200,
   ceiling_type: 'indefinite',
@@ -178,6 +180,7 @@ const sparseMetar: NormalizedMetar = {
   metar_type: 'METAR',
   observed_at: '2026-01-15T18:00:00.000Z',
   wind: { direction_deg: null, speed_kt: null, gust_kt: null },
+  remarks_decoded: null,
   visibility_sm: 'unknown',
   ceiling_ft: null,
   ceiling_type: null,
@@ -204,6 +207,7 @@ const calmMetar: NormalizedMetar = {
   metar_type: 'METAR',
   observed_at: '2026-01-15T18:00:00.000Z',
   wind: { direction_deg: 0, speed_kt: 0, gust_kt: null },
+  remarks_decoded: null,
   visibility_sm: '10+',
   ceiling_ft: null,
   ceiling_type: null,
@@ -1166,6 +1170,15 @@ describe('aviationGetMetar ceiling on an obscuration of undetermined height', ()
     return (blocks[0] as { type: string; text: string }).text;
   }
 
+  it('distinguishes absent sky reports from clear skies', () => {
+    for (const sky_condition of ['CLR', 'SKC', 'CAVOK']) {
+      expect(render({ ...ksea, clouds: [], sky_condition })).toContain('**Ceiling:** none');
+    }
+    expect(render({ ...ksea, clouds: [], sky_condition: null })).toContain(
+      '**Ceiling:** not reported',
+    );
+  });
+
   it('renders a VV/// obscuration as not determinable rather than as no ceiling', () => {
     // `METAR VOGA 092300Z 00000KT 0100 ... FG VV/// 27/26 Q1011`, reported
     // LIFR. FAA AIM 7-1-29 counts vertical visibility into an obscuration as a
@@ -1828,17 +1841,17 @@ describe('aviationGetMetar size notice', () => {
       },
     );
     it.each([
-      [40, undefined],
-      [41, undefined],
-      [40, 41],
-      [41, 41],
+      [30, undefined],
+      [31, undefined],
+      [30, 31],
+      [31, 31],
     ] as const)(
       `checks ${Object.keys(selector)} size guidance at %i with limit %s`,
       async (count, limit) => {
         mockFetchMetar.mockResolvedValue(stationsDraw(count));
         const result = await runToolContract(aviationGetMetar, { ...selector, limit });
         expect(result.structuredContent).toMatchObject({ shown: count });
-        if (count === 41 && !limit) {
+        if (count === 31 && !limit) {
           const phrase = state ? 'switch from state to bbox' : 'a smaller bbox';
           expect(result.structuredContent).toMatchObject({
             notice: expect.stringContaining(phrase),
@@ -1852,7 +1865,7 @@ describe('aviationGetMetar size notice', () => {
     );
   }
   /** The station count above which a survey that set no limit is told about it. */
-  const THRESHOLD = 40;
+  const THRESHOLD = 30;
 
   it('keeps the rows, their order, and every non-notice field of a large unbounded survey', async () => {
     // Characterization — the size sentence may only add to `notice`.
@@ -1883,7 +1896,7 @@ describe('aviationGetMetar size notice', () => {
   });
 
   it('counts stations after the reduction to the latest observation, not rows', async () => {
-    // 120 rows over 40 stations: 40 is the threshold, not past it.
+    // Multiple observations per station still count as one survey row.
     const { enrichment } = await surveyFor(repeatedDraw(THRESHOLD, 120));
 
     expect(enrichment).toMatchObject({ shown: THRESHOLD });
@@ -2092,24 +2105,24 @@ describe('aviationGetMetar flight_category filter', () => {
   });
 
   it('compares the size threshold against the stations left after the filter', async () => {
-    // 90 stations surveyed, 40 kept: at the threshold, so no size sentence.
+    // 90 stations surveyed, 30 kept: at the threshold, so no size sentence.
     const { enrichment } = await surveyFor(
-      stationsDraw(90, (i) => (i < 40 ? 'IFR' : 'VFR')),
+      stationsDraw(90, (i) => (i < 30 ? 'IFR' : 'VFR')),
       { flight_category: ['IFR'] },
     );
 
-    expect(enrichment).toMatchObject({ surveyed: 90, shown: 40 });
-    expect(String(enrichment.notice)).toContain('kept 40 of the 90');
+    expect(enrichment).toMatchObject({ surveyed: 90, shown: 30 });
+    expect(String(enrichment.notice)).toContain('kept 30 of the 90');
     expect(String(enrichment.notice)).not.toContain('no limit was set');
   });
 
   it('names the size lever one station past the threshold after the filter', async () => {
     const { enrichment } = await surveyFor(
-      stationsDraw(90, (i) => (i < 41 ? 'IFR' : 'VFR')),
+      stationsDraw(90, (i) => (i < 31 ? 'IFR' : 'VFR')),
       { flight_category: ['IFR'] },
     );
 
-    expect(String(enrichment.notice)).toContain('41 stations because no limit was set');
+    expect(String(enrichment.notice)).toContain('31 stations because no limit was set');
   });
 
   // -------------------------------------------------------------------------

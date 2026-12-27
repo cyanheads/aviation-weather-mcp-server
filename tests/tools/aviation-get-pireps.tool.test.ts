@@ -51,6 +51,7 @@ const pirep: NormalizedPirep = {
     { base_ft: 14000, top_ft: 18000, intensity: 'MOD', type: 'MIXED' },
   ],
   clouds: [{ cover: 'BKN', base_ft: 8000, top_ft: 15000 }],
+  visibility_unrestricted: false,
   visibility_sm: 10,
   temp_c: null,
   wind: null,
@@ -75,6 +76,7 @@ const aloftPirep: NormalizedPirep = {
   turbulence: [{ base_ft: null, top_ft: null, intensity: 'NEG', type: null, frequency: null }],
   icing: [],
   clouds: null,
+  visibility_unrestricted: null,
   visibility_sm: null,
   temp_c: 6,
   wind: { direction_deg: 190, speed_kt: 3 },
@@ -94,6 +96,7 @@ const minimalPirep: NormalizedPirep = {
   turbulence: [],
   icing: [],
   clouds: null,
+  visibility_unrestricted: null,
   visibility_sm: null,
   temp_c: null,
   wind: null,
@@ -116,6 +119,7 @@ const unknownAltitudePirep: NormalizedPirep = {
   turbulence: [],
   icing: [],
   clouds: [{ cover: 'OVC', base_ft: 2400, top_ft: null }],
+  visibility_unrestricted: null,
   visibility_sm: null,
   temp_c: null,
   wind: null,
@@ -135,6 +139,7 @@ const clearSkyPirep: NormalizedPirep = {
   turbulence: [{ base_ft: null, top_ft: null, intensity: 'NEG', type: null, frequency: null }],
   icing: [],
   clouds: [{ cover: 'CLR', base_ft: null, top_ft: null }],
+  visibility_unrestricted: null,
   visibility_sm: null,
   temp_c: null,
   wind: null,
@@ -154,6 +159,7 @@ const groundLevelPirep: NormalizedPirep = {
   turbulence: [{ base_ft: null, top_ft: null, intensity: 'NEG', type: null, frequency: null }],
   icing: [],
   clouds: null,
+  visibility_unrestricted: null,
   visibility_sm: null,
   temp_c: null,
   wind: null,
@@ -1742,6 +1748,15 @@ describe('aviationGetPireps request limit', () => {
     expect(notice).not.toContain('min_intensity');
     expect(notice).not.toMatch(/selects by recency alone/);
   });
+
+  it.each([undefined, 5])(
+    'qualifies intensity guidance and cap uncertainty with limit %s',
+    async (limit) => {
+      const { enrichment } = await runFor({ bbox: conus, limit }, page(AWC_MAX_ROWS));
+      expect(enrichment.notice).toContain('may be missing');
+      expect(enrichment.notice).toMatch(/min_intensity.*can miss/);
+    },
+  );
 
   it('still offers the severity lever when min_intensity is unset', async () => {
     const { enrichment } = await runFor({ station_id: 'KSEA', limit: 3 }, page(20));

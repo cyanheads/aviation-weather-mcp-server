@@ -2,10 +2,11 @@
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { expect, it, vi } from 'vitest';
 import { aviationFindStations } from '@/mcp-server/tools/definitions/aviation-find-stations.tool.js';
+import type { NormalizedStation } from '@/services/aviation-weather/types.js';
 
 vi.mock('@/services/aviation-weather/aviation-weather-service.js', () => ({
   getAviationWeatherService: () => ({
-    fetchStations: async () =>
+    fetchStations: async (): Promise<NormalizedStation[]> =>
       Array.from({ length: 401 }, (_, i) => ({
         id: `S${i}`,
         icao_id: null,
@@ -18,6 +19,7 @@ vi.mock('@/services/aviation-weather/aviation-weather-service.js', () => ({
         state: 'TX',
         country: 'US',
         data_types: [],
+        runways: null,
       })),
   }),
 }));

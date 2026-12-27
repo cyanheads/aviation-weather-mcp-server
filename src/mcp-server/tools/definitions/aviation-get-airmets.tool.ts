@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { continuationNotice, pageResults } from '@/mcp-server/tools/result-page.js';
+import { continuationNotice, pageResults, pageSizeNotice } from '@/mcp-server/tools/result-page.js';
 import {
   AirmetCoverageSchema,
   AirmetSchema,
@@ -135,7 +135,12 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
     total: z.number().describe('Matches in the available draw before paging.'),
     nextOffset: z.number().optional().describe('Next offset when more matches remain.'),
     truncated: z.boolean().describe('Whether matches remain after this page.'),
-    notice: z.string().optional().describe('Coverage, empty-result or continuation guidance.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Coverage, empty-result and paging guidance, including a size hint above 40 AIRMETs without a limit.',
+      ),
   },
   errors: [
     {
@@ -239,6 +244,17 @@ export const aviationGetAirmets = tool('aviation_get_airmets', {
       );
     } else if (page.rows.length === 0) {
       notices.push('The offset is past the last match in the available draw.');
+    }
+    if (limit === undefined && page.rows.length > 40) {
+      notices.push(
+        pageSizeNotice(page.rows.length, 'AIRMETs', [
+          product === 'all' &&
+            hazard !== 'FREEZING LEVEL' &&
+            (forecast_hour === undefined ? 'product' : 'product=gairmet'),
+          !hazard && 'hazard',
+          !bbox && 'bbox',
+        ]),
+      );
     }
     ctx.enrich({
       total: rows.length,

@@ -4,12 +4,14 @@
  * @module services/aviation-weather/types
  */
 
+import type { metarRemarks, RawRemarks } from './metar-remarks.js';
+
 // ---------------------------------------------------------------------------
 // Raw API response shapes
 // ---------------------------------------------------------------------------
 
 /** Raw METAR record from the AWC API (format=json). */
-export interface RawMetar {
+export interface RawMetar extends RawRemarks {
   altim: number | null;
   clouds: RawCloudLayer[] | null;
   /**
@@ -34,7 +36,6 @@ export interface RawMetar {
   rawOb: string;
   receiptTime: string; // ISO 8601 string
   reportTime: string; // ISO 8601 string
-  slp: number | null;
   temp: number | null;
   /**
    * Vertical visibility into an obscuration, in HUNDREDS of feet — a `VV002`
@@ -247,6 +248,7 @@ export interface NormalizedMetar {
   /** Null when the observation carried no weather group. */
   present_weather: NormalizedPresentWeather | null;
   raw_metar: string;
+  remarks_decoded: ReturnType<typeof metarRemarks>;
   /**
    * The sky condition the observation stated when it published no layer
    * heights — `CLR`, `SKC`, `CAVOK`, or `OVX` for an obscuration whose layer
@@ -405,6 +407,8 @@ export interface NormalizedPirep {
   temp_c: number | null;
   turbulence: NormalizedTurbulenceLayer[];
   visibility_sm: number | null;
+  /** True for FV99SM, false for measured distances and null for no reading. */
+  visibility_unrestricted: boolean | null;
   /**
    * The `/WX` flight-weather group, raw and decoded — never `/RM` remarks,
    * which AWC does not decode. Null when the report carried no phenomena.
@@ -417,6 +421,7 @@ export interface NormalizedPirep {
 export interface NormalizedAdvisory {
   advisory_type: string;
   altitude_high_ft: number | null;
+  altitude_high_open: boolean;
   altitude_low_ft: number | null;
   fir_id: string | null;
   fir_name: string | null;
@@ -473,6 +478,15 @@ export interface AdvisorySummary {
   unlocated: number;
 }
 
+/** AWC supplies a runway alignment without identifying its north reference. */
+export interface StationRunway {
+  alignment_deg: number | null;
+  id: string | null;
+  length_ft: number | null;
+  surface: string | null;
+  width_ft: number | null;
+}
+
 export interface NormalizedStation {
   /** Published alias fields that matched a requested code after exact lookup. */
   alias_matches?: { code: string; fields: ('iataId' | 'faaId')[] }[];
@@ -501,5 +515,7 @@ export interface NormalizedStation {
   /** Source-published variation, east positive; unknown syntax retains source text. */
   magnetic_declination?: { degrees: number | null; source: string } | null;
   name: string;
+  /** Null for area searches and unavailable airport data. An empty list is explicit. */
+  runways: StationRunway[] | null;
   state: string;
 }

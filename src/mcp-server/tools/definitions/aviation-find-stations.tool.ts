@@ -100,7 +100,7 @@ function pageNotice(shown: number, matched: number, offset: number, capped: bool
  * framework's 24,000-byte overflow budget at the heaviest measured per-station
  * cost — see decision 36 in docs/design.md.
  */
-const SIZE_NOTICE_THRESHOLD = 110;
+const SIZE_NOTICE_THRESHOLD = 100;
 
 /**
  * The size lever, for an area result that is large only because the call set
@@ -146,7 +146,7 @@ function notFoundHint(mode: 'station_ids' | 'bbox' | 'state'): string {
 export const aviationFindStations = tool('aviation_find_stations', {
   title: 'Find Aviation Weather Stations',
   description:
-    'Resolve airports and weather reporting stations by exact registry ID or published US IATA/FAA alias, or discover stations within a bounding box or US state. Returns identifier variants, coordinates, elevation, and available data types (METAR, TAF, SYNOP, etc.). Exact registry identifiers include ICAO IDs and buoy and mesonet IDs. Alias lookup returns every US station that matches after an exact miss. Provide exactly one of station_ids, bbox, or state. limit caps the response for bbox and state searches without changing the area searched.',
+    'Resolve airports and weather reporting stations by exact registry ID or published US IATA/FAA alias, or discover stations within a bounding box or US state. Returns identifiers, coordinates, elevation and data types (METAR, TAF, SYNOP, etc.). Named lookups also return published magnetic variation and runways when available. Exact registry IDs include ICAO, buoy and mesonet IDs. Alias lookup returns every US match after an exact miss. Provide exactly one of station_ids, bbox, or state. limit caps the response for bbox and state searches without changing the area searched.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     station_ids: stationArray(
@@ -242,6 +242,36 @@ export const aviationFindStations = tool('aviation_find_stations', {
               .optional()
               .describe(
                 'Published airport magnetic variation for named lookups; null when absent, unavailable, or an area search. Not a current geomagnetic model.',
+              ),
+            runways: z
+              .array(
+                z
+                  .object({
+                    id: z
+                      .string()
+                      .nullable()
+                      .describe('Published runway or helipad ID, e.g. 16C/34C or H1.'),
+                    length_ft: z
+                      .number()
+                      .nullable()
+                      .describe('Published length in feet, or null if unknown.'),
+                    width_ft: z
+                      .number()
+                      .nullable()
+                      .describe('Published width in feet, or null if unknown.'),
+                    surface: z.string().nullable().describe('AWC surface code as published.'),
+                    alignment_deg: z
+                      .number()
+                      .nullable()
+                      .describe(
+                        'Raw alignment in degrees, or null if unknown. AWC does not specify true or magnetic north. Do not compare directly with METAR or TAF winds, which use true north.',
+                      ),
+                  })
+                  .describe('One published runway or helipad.'),
+              )
+              .nullable()
+              .describe(
+                'Named lookups use one airport record for both variation and runways, preferring FAA over other sources. An empty array means none listed. Null for area searches or unavailable data.',
               ),
           })
           .describe('An aviation weather reporting station.'),
@@ -406,7 +436,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
       .string()
       .optional()
       .describe(
-        'Guidance for bbox row caps, paging and clamped limits, area results above 110 stations with no limit, unresolved identifiers, or unavailable supplementary magnetic variation. State snapshots are complete and never reach the stationinfo row cap. A failed airport lookup does not invalidate station identity.',
+        `Guidance for bbox row caps, paging and clamped limits, area results above ${SIZE_NOTICE_THRESHOLD} stations with no limit or offset, unresolved identifiers, or unavailable magnetic variation and runways. State snapshots are complete and never reach the stationinfo row cap. A failed airport lookup does not invalidate station identity.`,
       ),
   },
 
@@ -498,7 +528,7 @@ export const aviationFindStations = tool('aviation_find_stations', {
 
     const mode = stationIds?.length ? 'station_ids' : input.bbox ? 'bbox' : 'state';
     const svc = getAviationWeatherService();
-    let magneticDeclinationUnavailable = false;
+    let airportUnavailable = false;
     let uncheckedAliases: string[] = [];
     let stations: NormalizedStation[];
     try {
@@ -510,8 +540,8 @@ export const aviationFindStations = tool('aviation_find_stations', {
           onAliasLookupUnavailable: (codes) => {
             uncheckedAliases = codes;
           },
-          onMagneticDeclinationUnavailable: () => {
-            magneticDeclinationUnavailable = true;
+          onAirportUnavailable: () => {
+            airportUnavailable = true;
           },
         },
         ctx,
@@ -653,9 +683,9 @@ export const aviationFindStations = tool('aviation_find_stations', {
         );
       }
     }
-    if (magneticDeclinationUnavailable) {
+    if (airportUnavailable) {
       namedNotices.push(
-        'Airport magnetic variation is unavailable because the supplementary AWC airport lookup failed or timed out. Station results remain valid; retry station_ids to request published variation.',
+        'Airport magnetic variation and runways are unavailable because the supplementary AWC airport lookup failed or timed out. Station results remain valid. Retry station_ids to request airport data.',
       );
     }
     if (batch?.retry) namedNotices.push(batch.retry.trim());
@@ -694,8 +724,21 @@ export const aviationFindStations = tool('aviation_find_stations', {
       );
       if (s.magnetic_declination !== undefined)
         lines.push(
-          `**Magnetic variation:** ${s.magnetic_declination === null ? 'unknown (not supplied)' : `${s.magnetic_declination.degrees === null ? 'unknown degrees' : `${s.magnetic_declination.degrees}° (east positive)`}; source: ${s.magnetic_declination.source}`}`,
+          `**Magnetic variation:** ${s.magnetic_declination === null ? 'unknown' : `${s.magnetic_declination.degrees === null ? 'unknown degrees' : `${s.magnetic_declination.degrees}° (east positive)`}; source: ${s.magnetic_declination.source}`}`,
         );
+      if (!s.runways?.length) {
+        lines.push(`**Runways:** ${s.runways ? 'none listed' : 'unknown'}`);
+        continue;
+      }
+      lines.push(
+        '**Runways:** north reference unknown. Do not compare alignments directly with METAR or TAF winds, which use true north.',
+      );
+      for (const runway of s.runways) {
+        const alignment = runway.alignment_deg === null ? 'unknown' : `${runway.alignment_deg}°`;
+        lines.push(
+          `- ${runway.id ?? 'unknown'} | ${runway.length_ft ?? 'unknown'} × ${runway.width_ft ?? 'unknown'} ft | surface ${runway.surface ?? 'unknown'} | alignment ${alignment}`,
+        );
+      }
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

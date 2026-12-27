@@ -6,7 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { formatDegrees } from '@/mcp-server/tools/format-degrees.js';
-import { continuationNotice, pageResults } from '@/mcp-server/tools/result-page.js';
+import { continuationNotice, pageResults, pageSizeNotice } from '@/mcp-server/tools/result-page.js';
 import {
   isAdvisoryHazard,
   supportsAdvisoryHazard,
@@ -114,7 +114,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       .min(0)
       .optional()
       .describe(
-        'Optional finite altitude in feet MSL, rounded to the nearest 100 ft (half steps round upward). SIGMET sources use documented level filtering within ±3000 ft; CWA uses inclusive overlap with that band, lower edge clamped to zero. Unknown CWA bounds are retained and disclosed.',
+        'Altitude in feet MSL, rounded to the nearest 100 ft (ties upward). Local selection keeps possible overlaps with the inclusive ±3000 ft band, floored at zero. Open tops cannot exclude higher flights. CWAs with either bound unknown are retained.',
       ),
     limit: z
       .number()
@@ -201,7 +201,14 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
             altitude_high_ft: z
               .number()
               .nullable()
-              .describe('Upper altitude bound in feet MSL, or null if not specified.'),
+              .describe(
+                'Decoded upper altitude in feet MSL, or null if unspecified. With altitude_high_open this is a level the top exceeds.',
+              ),
+            altitude_high_open: z
+              .boolean()
+              .describe(
+                'True when the bulletin places the top above the decoded level. False means no such qualifier was established.',
+              ),
             movement: z
               .object({
                 direction_deg: z
@@ -230,7 +237,9 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
                   ),
               })
               .nullable()
-              .describe('System movement vector, or null if not available.'),
+              .describe(
+                'System movement vector, or null if unavailable. Domestic 180° at zero knots is suppressed when the bulletin gives no movement group.',
+              ),
             polygon: z
               .array(PolygonPointSchema)
               .nullable()
@@ -302,7 +311,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
               .enum(['upstream', 'client'])
               .nullable()
               .describe(
-                'Altitude selection mechanism, or null when omitted or coverage unavailable.',
+                'Local altitude selection (client), or null when omitted or coverage unavailable. The upstream value is reserved for older results.',
               ),
             altitude_unknown: z
               .number()
@@ -360,7 +369,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       .string()
       .optional()
       .describe(
-        'Coverage-scoped empty, bbox-removal or explicit-limit explanation and recovery. Failed sources never establish zero coverage.',
+        'Coverage, filtering, empty-result and paging guidance, including a size hint above 10 advisories without a limit. Failed sources never establish zero coverage.',
       ),
   },
 
@@ -520,7 +529,7 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
         const decoded = asOf === undefined ? 'active advisories' : 'advisories';
         if (summary.altitudeSelection)
           notices.push(
-            `No decoded ${decoded} after altitude selection; omit altitude_ft to broaden the draw. Unknown CWA bounds were retained; upstream-filtered counts describe only returned data.`,
+            `No decoded ${decoded} after altitude selection. Omit altitude_ft to broaden the draw. Counts describe available records only.`,
           );
         notices.push(
           `No decoded ${decoded} in readable sources (${scope})${asOf === undefined ? '' : ` at ${asOf}`}${input.hazard ? ` with hazard ${input.hazard}; this says nothing about other hazards. Drop the hazard filter to broaden the draw.` : '.'}${input.bbox ? ' The bbox is not the cause: the draw was already empty and the bbox never applied.' : ''}`,
@@ -555,6 +564,19 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
           notices.push('The offset is past the last match in the available draw.');
         }
       }
+      if (input.limit === undefined && advisories.length > 10) {
+        notices.push(
+          pageSizeNotice(advisories.length, 'advisories', [
+            input.advisory_type === 'all' &&
+              (!input.hazard ||
+                summary.coverage.filter((c) => c.status !== 'not_applicable').length > 1) &&
+              'advisory_type',
+            !input.hazard && 'hazard',
+            !input.bbox && 'bbox',
+            input.altitude_ft === undefined && 'altitude_ft',
+          ]),
+        );
+      }
       if (notices.length) ctx.enrich.notice(notices.join(' '));
     }
 
@@ -588,7 +610,9 @@ export const aviationGetAdvisories = tool('aviation_get_advisories', {
       const altLow =
         a.altitude_low_ft != null ? `${a.altitude_low_ft.toLocaleString()} ft` : 'not specified';
       const altHigh =
-        a.altitude_high_ft != null ? `${a.altitude_high_ft.toLocaleString()} ft` : 'not specified';
+        a.altitude_high_ft != null
+          ? `${a.altitude_high_open ? 'above ' : ''}${a.altitude_high_ft.toLocaleString()} ft`
+          : 'not specified';
       lines.push(`**Altitude:** ${altLow} – ${altHigh}`);
 
       const movDir =

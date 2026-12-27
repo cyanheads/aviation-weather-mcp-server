@@ -96,8 +96,8 @@ describe('advisory product contracts', () => {
     });
     const date = '&date=2026-12-04T10%3A00%3A00.000Z';
     expect(http.mock.calls.map(([url]) => String(url))).toEqual([
-      `https://aviationweather.gov/api/data/airsigmet?format=json&hazard=conv&level=250${date}`,
-      `https://aviationweather.gov/api/data/isigmet?format=json&hazard=ts&level=250${date}`,
+      `https://aviationweather.gov/api/data/airsigmet?format=json&hazard=conv${date}`,
+      `https://aviationweather.gov/api/data/isigmet?format=json&hazard=ts${date}`,
       `https://aviationweather.gov/api/data/cwa?format=json&hazard=ts${date}`,
     ]);
     expect(result.structuredContent).toMatchObject({
@@ -265,7 +265,7 @@ describe('advisory product contracts', () => {
           altitude_filter: null,
           altitude_unknown: null,
         },
-        { status: 'ok', altitude_filter: 'upstream' },
+        { status: 'ok', altitude_filter: 'client' },
         {
           status: 'not_applicable',
           drawn: null,
@@ -344,21 +344,21 @@ describe('advisory product contracts', () => {
     [35049, 350, 32000, 38000],
     [35050, 351, 32100, 38100],
   ])(
-    'rounds requested altitude %s to an integer upstream level',
+    'rounds requested altitude %s to a flight level for local selection',
     async (altitude, level, low, high) => {
       const result = await runToolContract(aviationGetAdvisories, { altitude_ft: altitude });
       expect(result.isError).not.toBe(true);
       expect(result.structuredContent).toMatchObject({
         altitude_selection: { requested_ft: altitude, level, band_low_ft: low, band_high_ft: high },
         coverage: [
-          { source: 'sigmet', altitude_filter: 'upstream' },
-          { source: 'isigmet', altitude_filter: 'upstream' },
+          { source: 'sigmet', altitude_filter: 'client' },
+          { source: 'isigmet', altitude_filter: 'client' },
           { source: 'cwa', altitude_filter: 'client' },
         ],
       });
-      for (const [url] of http.mock.calls.slice(0, 2))
-        expect(new URL(String(url)).searchParams.get('level')).toBe(String(level));
-      expect(new URL(String(http.mock.calls[2]![0])).searchParams.has('level')).toBe(false);
+      expect(http.mock.calls).toHaveLength(3);
+      for (const [url] of http.mock.calls)
+        expect(new URL(String(url)).searchParams.has('level')).toBe(false);
       expect(textOf(result)).toContain(`requested ${altitude} ft MSL`);
       expect(textOf(result)).toContain(`FL${level}`);
       expect(textOf(result)).toContain(`${low}–${high} ft MSL`);
@@ -414,7 +414,87 @@ describe('advisory product contracts', () => {
       ],
     });
   });
-  it('does not second-guess upstream SIGMET altitude selection and discloses unknowns', async () => {
+  it('keeps open tops and touching edges but excludes disjoint SIGMETs with only one known bound', async () => {
+    feeds.airsigmet = [
+      { ...domestic, altitudeHi2: 45000, rawAirSigmet: 'TS TOPS ABV FL450.' },
+      { ...domestic, altitudeHi1: 45000, rawAirSigmet: 'TS TOPS TO FL450.' },
+      { ...domestic, altitudeHi1: 46000, rawAirSigmet: 'TS TOPS TO FL460.' },
+      { ...domestic, altitudeLow1: 52001 },
+    ];
+    feeds.isigmet = [
+      { ...international, top: 39000, hazard: 'TS', rawSigmet: 'TS ABV FL390 STNR=' },
+      { ...international, top: 42000, rawSigmet: 'CB TOP\nABV\nFL420' },
+      { ...international, top: null, base: 52000 },
+      { ...international, top: 39000, hazard: 'TS', rawSigmet: 'TS TOP FL390 MOV W 15KT' },
+    ];
+    feeds.cwa = [{ ...cwa, base: 2000, top: 45000, rawText: 'TOPS ABV FL450.' }];
+    const result = await runToolContract(aviationGetAdvisories, { altitude_ft: 49000 });
+    expect(result.structuredContent).toMatchObject({
+      advisories: [
+        { altitude_high_ft: 45000, altitude_high_open: true },
+        { altitude_high_ft: 46000, altitude_high_open: false },
+        { altitude_high_ft: 39000, altitude_high_open: true },
+        { altitude_high_ft: 42000, altitude_high_open: true },
+        { altitude_low_ft: 52000, altitude_high_ft: null, altitude_high_open: false },
+        { altitude_high_ft: 45000, altitude_high_open: true },
+      ],
+      coverage: [{ altitude_unknown: 2 }, { altitude_unknown: 3 }, { altitude_unknown: 0 }],
+    });
+    expect(textOf(result)).toContain('above 45,000 ft');
+    expect(textOf(result)).not.toContain('above 46,000 ft');
+  });
+
+  it.each(['TURB', 'MTW'])(
+    'reads a standalone %s ABV level as a floor only with a matching lone decoded top',
+    async (hazard) => {
+      feeds.isigmet = [
+        { ...international, hazard, top: 12000, rawSigmet: `SEV ${hazard} ABV FL120 STNR` },
+        { ...international, hazard, top: 12000, rawSigmet: 'SEV TURB ABV FL140' },
+        { ...international, hazard, base: 1000, top: 12000, rawSigmet: 'SEV TURB ABV FL120' },
+        { ...international, hazard, top: 12000, rawSigmet: 'TOP ABV FL120' },
+      ];
+      const result = await runToolContract(aviationGetAdvisories, { advisory_type: 'isigmet' });
+      expect(result.structuredContent).toMatchObject({
+        advisories: [
+          { altitude_low_ft: 12000, altitude_high_ft: null, altitude_high_open: false },
+          { altitude_low_ft: null, altitude_high_ft: 12000, altitude_high_open: false },
+          { altitude_low_ft: 1000, altitude_high_ft: 12000, altitude_high_open: false },
+          { altitude_low_ft: null, altitude_high_ft: 12000, altitude_high_open: true },
+        ],
+      });
+      expect(textOf(result)).toContain('12,000 ft – not specified');
+      const below = await runToolContract(aviationGetAdvisories, {
+        advisory_type: 'isigmet',
+        altitude_ft: 8000,
+      });
+      expect(below.structuredContent).toMatchObject({ coverage: [{ drawn: 3 }] });
+    },
+  );
+
+  it('distinguishes absent domestic movement from explicit or unavailable evidence', async () => {
+    const row = { ...domestic, movementDir: 180, movementSpd: 0 };
+    feeds.airsigmet = [
+      { ...row, rawAirSigmet: 'SIGMET PAPA 3 SEV TURB.' },
+      { ...row, rawAirSigmet: 'MOV FROM 18030KT.', movementSpd: 30 },
+      { ...row, rawAirSigmet: 'TS MOV LTL.', movementDir: null },
+      { ...row, rawAirSigmet: null },
+      { ...row, rawAirSigmet: 'MOV FROM 18000KT.' },
+    ];
+    const result = await runToolContract(aviationGetAdvisories, { advisory_type: 'sigmet' });
+    expect(result.structuredContent).toMatchObject({
+      advisories: [
+        { movement: null },
+        { movement: { direction_deg: 180, speed_kt: 30 } },
+        { movement: { direction_deg: null, speed_kt: 0 } },
+        { movement: { direction_deg: 180, speed_kt: 0 } },
+        { movement: { direction_deg: 180, speed_kt: 0 } },
+      ],
+    });
+    expect(textOf(result)).toContain('**Movement:** not reported');
+    expect(textOf(result)).toContain('180° at 30 kt');
+  });
+
+  it('excludes known disjoint SIGMETs and discloses unknowns', async () => {
     feeds.isigmet = [
       { ...international, base: 0, top: 1000 },
       { ...international, base: null, top: null },
@@ -424,8 +504,8 @@ describe('advisory product contracts', () => {
       altitude_ft: 35000,
     });
     expect(result.structuredContent).toMatchObject({
-      advisories: [{ altitude_high_ft: 1000 }, { altitude_high_ft: null }],
-      coverage: [{ drawn: 2, altitude_unknown: 1 }],
+      advisories: [{ altitude_high_ft: null }],
+      coverage: [{ drawn: 1, altitude_unknown: 1 }],
     });
   });
   it('names altitude selection before bbox for empty and cancellation-only feeds', async () => {
@@ -603,7 +683,7 @@ describe('advisory product contracts', () => {
       );
     },
   );
-  it('keeps finite primary altitude bounds and domestic 180/0 movement', async () => {
+  it('keeps finite primary altitude bounds and explicitly reported domestic 180/0 movement', async () => {
     feeds.airsigmet = [
       {
         ...domestic,
@@ -611,6 +691,7 @@ describe('advisory product contracts', () => {
         altitudeLow2: 1000,
         altitudeHi1: 29000,
         altitudeHi2: 43000,
+        rawAirSigmet: 'TS MOV FROM 18000KT.',
         movementDir: 180,
         movementSpd: 0,
       },

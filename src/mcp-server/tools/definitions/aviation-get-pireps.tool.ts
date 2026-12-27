@@ -52,7 +52,7 @@ const TurbulenceLayerSchema = z
       .describe('Turbulence layer top altitude in feet MSL, or null if not specified.'),
     intensity: z
       .string()
-      .describe('Turbulence intensity (e.g., NEG, LGT, LGT-MOD, MOD, SEV, EXTRM).'),
+      .describe('Turbulence intensity (e.g., NEG, LGT, LGT-MOD, MOD, SEV, EXTM).'),
     type: z
       .string()
       .nullable()
@@ -176,9 +176,7 @@ function limitNotice(
   const scope = capped
     ? `${matched} report(s) that matched inside the capped page`
     : `${matched} matching report(s)`;
-  const severityLever = minIntensity
-    ? ''
-    : ' A limit selects by recency alone, so set min_intensity to have AWC narrow to the severe reports before it applies.';
+  const severityLever = minIntensity ? '' : INTENSITY_GUIDANCE;
   return `The request limited this result to the ${shown} most recent of ${scope}. That is not the upstream cap — every report counted here was examined, and raising or dropping limit returns the ones it withheld.${severityLever}`;
 }
 
@@ -189,6 +187,8 @@ function limitNotice(
  * see decision 36 in docs/design.md.
  */
 const SIZE_NOTICE_THRESHOLD = 50;
+const INTENSITY_GUIDANCE =
+  ' Set min_intensity to select by intensity before paging by recency. This filter can miss ranges and second layers.';
 
 /**
  * The size lever, for a result that is large only because the call set no
@@ -198,9 +198,7 @@ const SIZE_NOTICE_THRESHOLD = 50;
  * reason `limitNotice` gives.
  */
 function sizeNotice(shown: number, minIntensity: string | undefined): string {
-  const severityLever = minIntensity
-    ? ''
-    : ' Set min_intensity as well to have AWC narrow to the severe reports before a limit selects by recency.';
+  const severityLever = minIntensity ? '' : INTENSITY_GUIDANCE;
   return `This result returned ${shown} reports because no limit was set. Setting limit bounds the response without changing what is searched, keeping the most recent reports.${severityLever}`;
 }
 
@@ -320,7 +318,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
       .enum(['lgt', 'mod', 'sev'])
       .optional()
       .describe(
-        'Return only reports carrying at least one turbulence or icing layer at this intensity or above. The filter selects reports, not layers — a matching report still carries its lighter layers, so a result may include NEG, TRC, or LGT entries alongside the layer that matched. Optional.',
+        'Select reports at or above this intensity, keeping lighter layers too. AWC matches are supplemented from the next lower intensity (unfiltered for lgt) using both icing and turbulence layers and recognized range upper bounds. This can still miss qualifying reports.',
       ),
     offset: z
       .number()
@@ -380,7 +378,15 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
             visibility_sm: z
               .number()
               .nullable()
-              .describe('In-flight visibility in statute miles, or null if not reported.'),
+              .describe(
+                'In-flight visibility in statute miles, or null if unrestricted or unreported.',
+              ),
+            visibility_unrestricted: z
+              .boolean()
+              .nullable()
+              .describe(
+                'True for unrestricted flight visibility (FV99SM), false for a measured distance, null if unreported.',
+              ),
             temp_c: z
               .number()
               .nullable()
@@ -447,7 +453,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
     {
       reason: 'no_pireps_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No pilot reports found in the search area and time window.',
+      when: 'No matching pilot reports in the available draws. Intensity searches can miss qualifying ranges and second layers.',
       // PIREPs are sparse by nature, so an empty search is the common outcome
       // rather than an incident.
       severity: 'notice',
@@ -512,7 +518,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
     truncated: z
       .boolean()
       .describe(
-        'True when the upstream page hit the AWC row cap, so reports inside the search area and time window are missing from this result. False affirms the whole window was searched, which a count alone cannot establish.',
+        'True when any geographic or intensity draw hit the AWC row cap before filtering. False does not guarantee complete intensity coverage.',
       ),
     shown: z
       .number()
@@ -541,7 +547,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
       .number()
       .optional()
       .describe(
-        'Candidate rows AWC returned before radius and altitude filtering or antimeridian deduplication. Present when those steps narrowed capped draws; each draw has its own 400-row cap.',
+        'Candidate rows AWC returned across geographic and intensity draws before deduplication or filtering. Present when those steps narrowed capped draws. Each draw has its own 400-row cap.',
       ),
     notice: z
       .string()
@@ -619,6 +625,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
     let candidateRows: number | undefined;
     let candidateCapped: boolean | undefined;
     let candidateDraws = 1;
+    let supplementUnavailable = false;
     let radiusUnavailable = false;
     const radiusNotice = () =>
       radiusUnavailable
@@ -633,7 +640,14 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
           hours: input.hours,
           ...(input.as_of !== undefined ? { asOf: input.as_of } : {}),
           ...(level != null ? { level } : {}),
-          ...(input.min_intensity ? { minIntensity: input.min_intensity } : {}),
+          ...(input.min_intensity
+            ? {
+                minIntensity: input.min_intensity,
+                onSupplementUnavailable: () => {
+                  supplementUnavailable = true;
+                },
+              }
+            : {}),
           onCandidateRows: (rows, capped, draws) => {
             candidateRows = rows;
             candidateCapped = capped;
@@ -675,6 +689,14 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
     }
 
     const rawCount = candidateRows ?? pireps.length;
+    const intensityNotice = input.min_intensity
+      ? `${supplementUnavailable ? 'Some lower-intensity data was unavailable. ' : ''}Intensity filtering may miss qualifying ranges or second layers. For broader coverage, omit the intensity filter and search smaller areas.`
+      : '';
+    const drawKind = input.min_intensity
+      ? candidateDraws > 2
+        ? 'antimeridian and intensity'
+        : 'intensity'
+      : 'antimeridian';
     const radialCount = pireps.length;
 
     // A report whose altitude is unknown cannot be shown to satisfy a bound, so
@@ -742,7 +764,11 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
 
       if (altFiltered && partialDraw) {
         const why = [
-          capped ? `AWC capped this query at ${AWC_MAX_ROWS} reports` : null,
+          capped
+            ? candidateDraws > 1
+              ? `at least one of the ${drawKind} draws reached the ${AWC_MAX_ROWS}-row cap`
+              : `AWC capped this query at ${AWC_MAX_ROWS} reports`
+            : null,
           drawScope ? `the draw was narrowed upstream to ${drawScope}` : null,
         ]
           .filter(Boolean)
@@ -755,7 +781,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
         message = `No PIREPs in the search area matched the altitude filter (${altRange}). ${radialCount} report(s) were found at other or unreported altitudes.`;
         recovery = `Remove or adjust altitude_min_ft / altitude_max_ft. ${radialCount} PIREP(s) exist in the area at other or unreported altitudes.`;
       } else if (drawScope) {
-        message = `No PIREPs matching ${drawScope} were found in the search area for the ${input.as_of ? '' : 'past '}${input.hours} hour(s). That narrowing was applied upstream, so reports outside it were never drawn.`;
+        message = `No PIREPs matching ${drawScope} were found in the available draws for the ${input.as_of ? '' : 'past '}${input.hours} hour(s).`;
         recovery = `Relax ${relaxable}${widen ? `, or ${widen}` : ''}. ${sparse}`;
       } else {
         message = `No PIREPs found in the search area for the ${input.as_of ? '' : 'past '}${input.hours} hour(s).`;
@@ -771,7 +797,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
       const anchor = input.as_of ? `The lookback ends at ${input.as_of}.` : '';
       throw ctx.fail(
         'no_pireps_found',
-        [message, anchor, radiusNotice()].filter(Boolean).join(' '),
+        [message, anchor, radiusNotice(), intensityNotice].filter(Boolean).join(' '),
         {
           recovery: { hint: recovery },
           ...(capped ? { truncated: true, cap: AWC_MAX_ROWS, upstreamRows: rawCount } : {}),
@@ -798,12 +824,14 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
     // case in turn and the notice is written once. The size sentence never
     // meets the limit one: it is owed only to a call that set no limit.
     const narrowed =
-      matched < rawCount
-        ? ` — the ${radialCount < rawCount ? 'geographic selection' : 'altitude filter'}${radialCount < rawCount && (altMin != null || altMax != null) ? ' and altitude filter' : ''} then narrowed that capped page to ${matched} report(s)`
-        : '';
+      input.min_intensity && matched < rawCount
+        ? ` — ${matched} report(s) matched after deduplication and filtering`
+        : matched < rawCount
+          ? ` — the ${radialCount < rawCount ? 'geographic selection' : 'altitude filter'}${radialCount < rawCount && (altMin != null || altMax != null) ? ' and altitude filter' : ''} then narrowed that capped page to ${matched} report(s)`
+          : '';
     const notice = [
       capped
-        ? `${candidateDraws > 1 ? `AWC served ${rawCount} candidate rows across ${candidateDraws} antimeridian draws; at least one reached its ${AWC_MAX_ROWS}-row per-request maximum` : `AWC served ${rawCount} reports for this query, its per-request maximum`}, so reports inside the search area and the ${input.hours}-hour window are missing from this result${narrowed}. Narrow the search — ${levers} — and re-run. ${altitudeLeverNote(level)}`
+        ? `${candidateDraws > 1 ? `AWC served ${rawCount} candidate rows across ${candidateDraws} ${drawKind} draws; at least one reached its ${AWC_MAX_ROWS}-row per-request maximum` : `AWC served ${rawCount} reports for this query, its per-request maximum`}, so reports inside the search area and the ${input.hours}-hour window may be missing from this result${narrowed}. Narrow the search — ${levers} — and re-run. ${altitudeLeverNote(level)}`
         : null,
       input.offset !== undefined
         ? `Returned ${shown} of ${matched} matches from offset ${input.offset} in this draw.`
@@ -816,6 +844,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
         ? sizeNotice(shown, input.min_intensity)
         : null,
       radiusNotice(),
+      intensityNotice,
     ]
       .filter(Boolean)
       .join(' ');
@@ -877,6 +906,7 @@ export const aviationGetPireps = tool('aviation_get_pireps', {
         lines.push(`**Clouds:** ${cloudStr}`);
       }
 
+      if (p.visibility_unrestricted) lines.push('**Visibility:** unrestricted');
       if (p.visibility_sm != null) lines.push(`**Visibility:** ${p.visibility_sm} sm`);
       const aloft = [
         p.temp_c != null ? `**Temperature:** ${p.temp_c}°C` : null,

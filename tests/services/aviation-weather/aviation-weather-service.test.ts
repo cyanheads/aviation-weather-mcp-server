@@ -195,6 +195,83 @@ describe('AWC historical retrieval', () => {
 });
 
 describe('AWC weather survey selectors', () => {
+  it.each([
+    [47.123456, -122.765432, 48.123456, -121.765432, '47.123456,-122.765432,48.123456,-121.765432'],
+    [
+      47.1234567,
+      -122.7654321,
+      48.1234567,
+      -121.7654321,
+      '47.123456,-122.765433,48.123457,-121.765432',
+    ],
+    [-1e-9, -180, 90, 1e-8, '-0.000001,-180,90,0.000001'],
+    [-90, -1e-10, -89.9999999, 180, '-90,-0.000001,-89.999999,180'],
+    [0, 0, 0, 0, '0,0,0,0'],
+  ] as const)(
+    'encloses %s,%s,%s,%s on all four AWC endpoints',
+    async (minLat, minLon, maxLat, maxLon, expected) => {
+      vi.mocked(fetchWithTimeout).mockImplementation(async () => jsonResponse([]));
+      const ctx = createMockContext();
+      const bbox = { minLat, minLon, maxLat, maxLon };
+      await svc.fetchMetar({ bbox, hours: 1 }, ctx);
+      await svc.fetchTaf({ bbox }, ctx);
+      await svc.fetchPireps({ bbox, hours: 3 }, ctx);
+      await svc.fetchStations({ bbox }, ctx);
+      expect(
+        vi
+          .mocked(fetchWithTimeout)
+          .mock.calls.map(([url]) => new URL(url).searchParams.get('bbox')),
+      ).toEqual([expected, expected, expected, expected]);
+    },
+  );
+
+  it('resolves exact station positions in one query without airport enrichment', async () => {
+    vi.mocked(fetchWithTimeout).mockResolvedValueOnce(
+      jsonResponse([
+        { id: 'KSEA', icaoId: 'KSEA', lat: 47.44, lon: -122.31, country: 'US', state: 'WA' },
+        { id: 'EGLL', lat: 51.47, lon: -0.45 },
+        { id: 'XXXX', lat: null, lon: 0 },
+        { id: 'ZZZZ', lat: 0, lon: 181 },
+        { id: 'QWER', lat: 1, lon: 1 },
+      ]),
+    );
+    const positions = await svc.fetchStationPositions(
+      ['KSEA', 'EGLL', 'XXXX', 'ZZZZ'],
+      createMockContext(),
+    );
+    expect(fetchWithTimeout).toHaveBeenCalledOnce();
+    expect(new URL(lastRequestUrl()).searchParams.get('ids')).toBe('KSEA,EGLL,XXXX,ZZZZ');
+    expect(positions).toEqual(
+      new Map([
+        ['KSEA', { lat: 47.44, lon: -122.31, country: 'US', state: 'WA' }],
+        ['EGLL', { lat: 51.47, lon: -0.45, country: null, state: null }],
+      ]),
+    );
+  });
+
+  it.each([
+    ['TAF AMD KSEA 140500Z 1405/1511', ' NO AMDS', true, 'yes'],
+    ['TAF KSEA 140500Z 1405/1511 AMD NOT SKED', ' AMD NOT SKED', false, 'no'],
+    ['TAF COR KSEA 140500Z 1405/1511', 'NO AMDS', false, 'no'],
+    ['unknown', 'RMK AMD', null, 'unknown'],
+    ['TAF KSEA 140500Z 1405/1511', ' AMD ', true, 'yes'],
+    ['TAF COR KSEA 140500Z 1405/1511', 'AMD', true, 'yes'],
+    ['unknown', ' AMD', true, 'yes'],
+  ] as const)('classifies %s with remarks %s', async (rawTAF, remarks, amended, reading) => {
+    vi.mocked(fetchWithTimeout).mockResolvedValue(
+      jsonResponse([{ ...rawTafKSEA, rawTAF, remarks }]),
+    );
+    initAviationWeatherService({} as AppConfig, {} as StorageService);
+    const result = await runToolContract(aviationGetTaf, { station_ids: ['KSEA'] });
+    expect(result.structuredContent).toMatchObject({
+      forecasts: [{ amended, remarks: remarks.trim(), raw_taf: rawTAF }],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain(`**Amended:** ${reading}`);
+    expect(text).toContain(`**Remarks:** ${remarks.trim()}`);
+    expect(text).toContain(rawTAF);
+  });
+
   it('preserves live-shape supplemental TAF fields through both response surfaces', async () => {
     const period = rawTafKSEA.fcsts[0]!;
     vi.mocked(fetchWithTimeout).mockResolvedValue(
@@ -1708,6 +1785,287 @@ describe('AviationWeatherService PIREP cloud layers', () => {
   });
 });
 
+describe('AWC observation groups', () => {
+  const bbox = { minLat: 25, minLon: -125, maxLat: 49, maxLon: -66 };
+  beforeEach(() => {
+    initAviationWeatherService({} as AppConfig, {} as StorageService);
+  });
+
+  it.each([
+    ['1/4SM RMK M1/4SM', 0.25, '0.25'],
+    ['0400 TEMPO M1/4SM', 0.25, '0.25'],
+    ['10SM BECMG M1/4SM', '10+', '10+'],
+    ['XM1/4SM', 0.25, '0.25'],
+    ['M1/4SMX', 0.25, '0.25'],
+    ['M1/0SM', 0.25, '0.25'],
+    ['M1/4SM R28R/1000V1800FT FG VV002', 0.25, '<0.25'],
+    ['M1/8SM', 0.125, '<0.125'],
+  ] as const)('keeps prevailing visibility in %s', async (group, visib, visibility_sm) => {
+    const rawOb = `KDEN 151853Z AUTO 18008KT ${group}`;
+    vi.mocked(fetchWithTimeout).mockResolvedValue(
+      jsonResponse([{ ...rawMetarKDEN, rawOb, visib }]),
+    );
+    const result = await runToolContract(aviationGetMetar, { bbox });
+    expect(result.structuredContent).toMatchObject({
+      observations: [{ visibility_sm, raw_metar: rawOb }],
+    });
+    expect(JSON.stringify(result.content)).toContain(
+      `**Visibility:** ${visibility_sm.replaceAll('<', 'less than ')} sm`,
+    );
+  });
+
+  it.each([
+    ['/WX FV99SM /TA 10', 99, null, true],
+    ['/WXFV99SM', '99', null, true],
+    ['/WX FV00SM', '0', 0, false],
+    ['/WX FV20SM/RM FV99SM', 20, 20, false],
+    ['/WX FV03SM FV99SM', 3, 3, false],
+    ['/WX XFV99SM', 99, 99, false],
+    ['/WX FV99SMX', 99, 99, false],
+    ['/RM /WX FV99SM', null, null, null],
+  ] as const)(
+    'keeps flight visibility in %s',
+    async (group, visib, visibility_sm, visibility_unrestricted) => {
+      const rawOb = `KSEA UA /OV SEA${group}`;
+      vi.mocked(fetchWithTimeout).mockResolvedValue(jsonResponse([{ ...rawPirep, rawOb, visib }]));
+      const result = await runToolContract(aviationGetPireps, { bbox });
+      expect(result.structuredContent).toMatchObject({
+        pireps: [{ visibility_sm, visibility_unrestricted, raw_pirep: rawOb }],
+      });
+      if (visib != null)
+        expect(JSON.stringify(result.content)).toContain(
+          `**Visibility:** ${visibility_unrestricted ? 'unrestricted' : `${visibility_sm} sm`}`,
+        );
+    },
+  );
+
+  it.each([0, 1])('discloses an unavailable supplement with %i primary reports', async (count) => {
+    vi.mocked(fetchWithTimeout)
+      .mockResolvedValueOnce(jsonResponse(count ? [rawPirep] : []))
+      .mockRejectedValueOnce(new McpError(JsonRpcErrorCode.ServiceUnavailable, 'offline'));
+    const result = await runToolContract(aviationGetPireps, { bbox, min_intensity: 'mod' });
+    if (count) expect(result.structuredContent).toMatchObject({ shown: 1 });
+    else
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'no_pireps_found',
+            recovery: { hint: expect.stringContaining('Relax min_intensity') },
+          },
+        },
+      });
+    for (const surface of [result.content, result.structuredContent])
+      expect(JSON.stringify(surface)).toContain('unavailable');
+  });
+
+  it.each([400, 422])(
+    'retains a successful intensity draw when only its supplemental query gets HTTP %i',
+    async (status) => {
+      vi.mocked(fetchWithTimeout)
+        .mockResolvedValueOnce(jsonResponse([rawPirep]))
+        .mockRejectedValueOnce(
+          new McpError(JsonRpcErrorCode.InvalidParams, 'rejected query', { status }),
+        );
+      const result = await runToolContract(aviationGetPireps, { bbox, min_intensity: 'mod' });
+      expect(result.structuredContent).toMatchObject({
+        shown: 1,
+        notice: expect.stringContaining('unavailable'),
+      });
+      expect(JSON.stringify(result.content)).toContain(rawPirep.rawOb);
+    },
+  );
+
+  it('keeps the primary and all valid supplemental matches despite malformed rows', async () => {
+    vi.mocked(fetchWithTimeout)
+      .mockResolvedValueOnce(jsonResponse([rawPirep]))
+      .mockResolvedValueOnce(
+        jsonResponse([
+          null,
+          { ...rawPirep, rawOb: 'bad', tbInt1: 5 },
+          { ...rawPirep, rawOb: 'second', icgInt2: 'MOD' },
+        ]),
+      );
+    const result = await runToolContract(aviationGetPireps, { bbox, min_intensity: 'mod' });
+    expect(result.structuredContent).toMatchObject({
+      shown: 2,
+      notice: expect.stringContaining('unavailable'),
+    });
+    expect(JSON.stringify(result.content)).toContain('second');
+  });
+
+  it('counts a capped supplement before rejecting lighter rows on an empty search', async () => {
+    vi.mocked(fetchWithTimeout)
+      .mockResolvedValueOnce(jsonResponse([]))
+      .mockResolvedValueOnce(jsonResponse(Array(400).fill(rawPirep)));
+    const result = await runToolContract(aviationGetPireps, { bbox, min_intensity: 'mod' });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'no_pireps_found', truncated: true, upstreamRows: 400 } },
+    });
+    expect(JSON.stringify(result.content)).toContain('may miss');
+  });
+
+  it('discloses the intensity draws on a capped supplement and a page past the end', async () => {
+    vi.mocked(fetchWithTimeout)
+      .mockResolvedValueOnce(jsonResponse([rawPirep]))
+      .mockResolvedValueOnce(jsonResponse(Array(400).fill(rawPirep)));
+    const result = await runToolContract(aviationGetPireps, {
+      bbox,
+      min_intensity: 'sev',
+      offset: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      matched: 1,
+      shown: 0,
+      truncated: true,
+      upstreamRows: 401,
+      pireps: [],
+    });
+    const text = JSON.stringify(result.content);
+    expect(text).toContain('intensity');
+    expect(text).not.toMatch(/antimeridian|geographic selection/);
+  });
+
+  it('propagates cancellation after the primary draw succeeds', async () => {
+    const controller = new AbortController();
+    vi.mocked(fetchWithTimeout)
+      .mockResolvedValueOnce(jsonResponse([rawPirep]))
+      .mockImplementationOnce(async () => {
+        controller.abort();
+        throw controller.signal.reason;
+      });
+    await expect(
+      svc.fetchPireps(
+        { bbox, hours: 1, minIntensity: 'sev' },
+        createMockContext({ signal: controller.signal }),
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('keeps a sparse pressure and trace report separate from altimeter setting', async () => {
+    const rawOb = 'KDEN 151853Z A2992 RMK SLP181 P0000 60000 T00890089 53008';
+    vi.mocked(fetchWithTimeout).mockResolvedValue(
+      jsonResponse([
+        { ...rawMetarKDEN, rawOb, slp: 1018.1, precip: 0.005, pcp3hr: 0.005, presTend: 0.8 },
+      ]),
+    );
+    const result = await runToolContract(aviationGetMetar, { bbox });
+    expect(result.structuredContent).toMatchObject({
+      observations: [
+        {
+          raw_metar: rawOb,
+          remarks_decoded: {
+            sea_level_pressure_hpa: 1018.1,
+            precip_1h_in: 0.005,
+            precip_3h_in: 0.005,
+            pressure_tendency_3h_hpa: 0.8,
+          },
+        },
+      ],
+    });
+    expect(JSON.stringify(result.structuredContent)).not.toContain('precip_6h_in');
+    const text = JSON.stringify(result.content);
+    for (const reading of ['1018.1 hPa', '+0.8 hPa', '1h trace', '3h trace'])
+      expect(text).toContain(reading);
+  });
+
+  it('preserves zero and signed readings and omits unavailable remarks', async () => {
+    vi.mocked(fetchWithTimeout).mockResolvedValue(
+      jsonResponse([
+        rawMetarKDEN,
+        {
+          ...rawMetarKDEN,
+          presTend: -2,
+          maxT: 0,
+          minT: -3,
+          maxT24: 4,
+          minT24: -8,
+          precip: 0,
+          pcp3hr: 0.21,
+          pcp6hr: 0.005,
+          pcp24hr: 0.005,
+          snow: 1,
+        },
+      ]),
+    );
+    const result = await runToolContract(aviationGetMetar, { station_ids: ['KDEN'] });
+    expect(result.structuredContent).toMatchObject({
+      observations: [
+        { remarks_decoded: null },
+        {
+          remarks_decoded: {
+            pressure_tendency_3h_hpa: -2,
+            temp_max_6h_c: 0,
+            temp_min_6h_c: -3,
+            temp_max_24h_c: 4,
+            temp_min_24h_c: -8,
+            precip_1h_in: 0,
+            precip_3h_in: 0.21,
+            precip_6h_in: 0.005,
+            precip_24h_in: 0.005,
+            snow_depth_in: 1,
+          },
+        },
+      ],
+    });
+    const text = JSON.stringify(result.content);
+    for (const reading of [
+      '-2 hPa',
+      '0°C',
+      '-3°C',
+      '4°C',
+      '-8°C',
+      '1h 0 in',
+      '3h 0.21 in',
+      '6h trace',
+      '24h trace',
+      'snow depth 1 in',
+    ])
+      expect(text).toContain(reading);
+  });
+
+  it.each([
+    ['lgt', null, { tbInt1: 'SMTH-LGT' }],
+    ['lgt', null, { icgInt2: 'TRC-LGT' }],
+    ['mod', 'lgt', { tbInt1: 'LGT-MOD' }],
+    ['mod', 'lgt', { tbInt1: 'LGT', tbInt2: 'MOD' }],
+    ['sev', 'mod', { icgInt1: 'MOD-SEV' }],
+    ['sev', 'mod', { tbInt2: 'MOD-EXTM' }],
+    ['sev', 'mod', { icgInt1: 'MOD', icgInt2: 'SEV' }],
+  ] as const)('supplements %s from %s for %o', async (min_intensity, lower, layer) => {
+    const primary = { ...rawPirep, rawOb: 'primary' };
+    const supplemental = { ...rawPirep, ...layer, rawOb: 'second', obsTime: rawPirep.obsTime + 1 };
+    vi.mocked(fetchWithTimeout).mockImplementation(async (url) =>
+      jsonResponse(
+        new URL(String(url)).searchParams.get('inten') === lower
+          ? [
+              primary,
+              supplemental,
+              {
+                ...rawPirep,
+                rawOb: '/RM SEV',
+                tbInt1: 'NEG',
+                tbInt2: 'FAKE-SEV',
+                icgInt1: 'TRC',
+                icgInt2: 'SEVclr',
+              },
+            ]
+          : [primary],
+      ),
+    );
+    const result = await runToolContract(aviationGetPireps, { bbox, min_intensity, limit: 1 });
+    expect(result.structuredContent).toMatchObject({
+      matched: 2,
+      nextOffset: 1,
+      truncated: false,
+      pireps: [{ raw_pirep: 'second' }],
+      notice: expect.stringContaining('may miss'),
+    });
+    expect(JSON.stringify(result.content)).toContain('may miss');
+    const second = await runToolContract(aviationGetPireps, { bbox, min_intensity, offset: 1 });
+    expect(second.structuredContent).toMatchObject({ pireps: [{ raw_pirep: 'primary' }] });
+  });
+});
+
 describe('aviation_get_pireps SKC layer on both response surfaces', () => {
   // The tool tests mock the service at the normalized level, so this runs the
   // real normalization under the real tool to reach both surfaces.
@@ -1720,6 +2078,56 @@ describe('aviation_get_pireps SKC layer on both response surfaces', () => {
     const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
     return { structured: result.structuredContent as { pireps: { clouds: unknown }[] }, text };
   }
+
+  it.each([
+    ['OVC040', 'OVC', 4000],
+    ['OVC 014', 'OVC', 1400],
+    ['BKN048-TOPUNKN', 'BKN', 4800],
+    ['BKN015-UNKN', 'BKN', 1500],
+  ] as const)('corrects a sole base in %s', async (group, cover, top) => {
+    const { structured, text } = await surfaces(`UA /SK ${group}`, [{ cover, base: 0, top }]);
+    expect(structured.pireps[0]!.clouds).toEqual([{ cover, base_ft: top, top_ft: null }]);
+    expect(text).toContain(`${cover} ${top.toLocaleString()} ft base, top unknown`);
+  });
+
+  it.each([
+    'OVC-TOP040',
+    'TOPS OVC 040',
+    '035OVC040',
+    'IMC/RM OVC040',
+    'IMC/WX OVC040',
+    'OVC040/OVC-TOP040',
+  ])('leaves an unconfirmed base in %s alone', async (group) => {
+    const { structured } = await surfaces(`UA /SK ${group}`, [
+      { cover: 'OVC', base: 0, top: 4000 },
+    ]);
+    expect(structured.pireps[0]!.clouds).toEqual([{ cover: 'OVC', base_ft: null, top_ft: 4000 }]);
+  });
+
+  it.each([
+    ['OVC040/OVC-TOP040', 'OVC', 4000, 4000, null],
+    ['SCT030 SCT065', 'SCT', 3000, 6500, 6500],
+  ] as const)('matches separate occurrences in %s', async (group, cover, first, second, base) => {
+    const { structured } = await surfaces(`UA /SK ${group}`, [
+      { cover, base: 0, top: first },
+      { cover, base: 0, top: second },
+    ]);
+    expect(structured.pireps[0]!.clouds).toEqual([
+      { cover, base_ft: first, top_ft: null },
+      { cover, base_ft: base, top_ft: base ? null : second },
+    ]);
+  });
+
+  it('matches the second layer after a bounded layer', async () => {
+    const { structured } = await surfaces('UA /SK BKN060-TOP070/BKN090-TOP UNKN', [
+      { cover: 'BKN', base: 6000, top: 7000 },
+      { cover: 'BKN', base: 0, top: 9000 },
+    ]);
+    expect(structured.pireps[0]!.clouds).toEqual([
+      { cover: 'BKN', base_ft: 6000, top_ft: 7000 },
+      { cover: 'BKN', base_ft: 9000, top_ft: null },
+    ]);
+  });
 
   it('renders an SKC report as SKC alone', async () => {
     const { structured, text } = await surfaces('CAD UA /OV CAD/TM 1607/FL050/TP C172/SK SKC', [
@@ -1838,6 +2246,7 @@ describe('AviationWeatherService PIREP temperature, wind, and weather', () => {
       icing: [],
       clouds: [{ cover: 'OVC', base_ft: 2000, top_ft: 2700 }],
       visibility_sm: 5,
+      visibility_unrestricted: false,
       raw_pirep: rawPirep.rawOb,
     });
   });
@@ -1993,13 +2402,13 @@ describe('AviationWeatherService request construction', () => {
         createMockContext(),
       );
       expect(result.map((report) => report.raw_pirep)).toEqual(['inside']);
-      expect(counts).toHaveBeenCalledWith(2 * draws, false, draws);
-      expect(fetchWithTimeout).toHaveBeenCalledTimes(1 + draws);
-      for (const [url] of vi.mocked(fetchWithTimeout).mock.calls.slice(1)) {
+      expect(counts).toHaveBeenCalledWith(4 * draws, false, 2 * draws);
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1 + 2 * draws);
+      for (const [index, [url]] of vi.mocked(fetchWithTimeout).mock.calls.slice(1).entries()) {
         const query = new URL(String(url)).searchParams;
         expect(query.get('age')).toBe('12');
         expect(query.get('level')).toBe('0');
-        expect(query.get('inten')).toBe('sev');
+        expect(query.get('inten')).toBe(index < draws ? 'sev' : 'mod');
         const box = query.get('bbox')!.split(',').map(Number);
         expect(box[0]).toBeLessThanOrEqual(box[2]!);
         expect(box[1]).toBeLessThanOrEqual(box[3]!);
@@ -2470,12 +2879,18 @@ describe('AviationWeatherService PIREP upstream narrowing', () => {
       { stationId: 'KDEN', distanceNm: 200, hours: 12, minIntensity: 'mod' },
       createMockContext(),
     );
-    expect(lastRequestUrl()).toMatch(queryParam('inten', 'mod'));
+    expect(String(vi.mocked(fetchWithTimeout).mock.calls.at(-2)?.[0])).toMatch(
+      queryParam('inten', 'mod'),
+    );
+    expect(lastRequestUrl()).toMatch(queryParam('inten', 'lgt'));
   });
 
   it('sends inten in a bbox search', async () => {
     await svc.fetchPireps({ bbox, hours: 12, minIntensity: 'sev' }, createMockContext());
-    expect(lastRequestUrl()).toMatch(queryParam('inten', 'sev'));
+    expect(String(vi.mocked(fetchWithTimeout).mock.calls.at(-2)?.[0])).toMatch(
+      queryParam('inten', 'sev'),
+    );
+    expect(lastRequestUrl()).toMatch(queryParam('inten', 'mod'));
   });
 
   it('sends both together', async () => {
@@ -2483,9 +2898,11 @@ describe('AviationWeatherService PIREP upstream narrowing', () => {
       { bbox, hours: 12, level: 190, minIntensity: 'mod' },
       createMockContext(),
     );
-    const url = lastRequestUrl();
+    const url = String(vi.mocked(fetchWithTimeout).mock.calls.at(-2)?.[0]);
     expect(url).toMatch(queryParam('level', 190));
     expect(url).toMatch(queryParam('inten', 'mod'));
+    expect(lastRequestUrl()).toMatch(queryParam('level', 190));
+    expect(lastRequestUrl()).toMatch(queryParam('inten', 'lgt'));
   });
 
   it('sends neither when neither was asked for', async () => {

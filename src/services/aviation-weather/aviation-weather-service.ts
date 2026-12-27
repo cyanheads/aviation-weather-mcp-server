@@ -4,7 +4,7 @@
  * @module services/aviation-weather/aviation-weather-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   JsonRpcErrorCode,
@@ -18,8 +18,12 @@ import { getServerConfig } from '@/config/server-config.js';
 import { type AdvisoryParams, fetchAdvisoryProducts } from './advisory-products.js';
 import { type AirmetParams, airmetNoContent, fetchAirmetProducts } from './airmet-products.js';
 import { isUpstreamCapped } from './awc-limits.js';
+import { awcBbox } from './bbox.js';
 import { historyQuery } from './history-anchor.js';
-import { enrichStationMagneticDeclination } from './station-magnetic-declination.js';
+import { metarRemarks } from './metar-remarks.js';
+import { pirepClouds } from './pirep-clouds.js';
+import { lowerIntensity, meetsIntensity, SupplementalPirepSchema } from './pirep-intensity.js';
+import { enrichStationAirports } from './station-airports.js';
 import { STATION_ALIAS_CODE, StationSnapshot } from './station-snapshot.js';
 import { isSupportedState } from './supported-states.js';
 import type {
@@ -297,10 +301,21 @@ function skyConditionWithoutLayers(
   return layers.length === 0 ? strOrNull(stated) : null;
 }
 
+/** An M prefix qualifies only the prevailing visibility, ahead of weather and trends. */
+function prevailingVisibility({ rawOb, visib }: RawMetar): string {
+  const decoded = visib == null ? 'unknown' : String(visib);
+  if (!rawOb.includes('SM')) return decoded;
+  const group =
+    /^(?:(?:METAR|SPECI)\s+)?(?:COR\s+)?[A-Z0-9]{4}\s+\d{6}Z\s+(?:(?:AUTO|COR)\s+)*(?:(?:[\d/]{3}|VRB)[\d/]{2,3}(?:G\d{2,3})?(?:KT|MPS|KMH)\s+)?(?:\d{3}V\d{3}\s+)?M(\d{1,2})\/(\d{1,2})SM(?=\s|$)/.exec(
+      rawOb.trimStart(),
+    );
+  if (!group) return decoded;
+  const fraction = Number(group[1]) / Number(group[2]);
+  return fraction > 0 && fraction < 1 ? `<${fraction}` : decoded;
+}
+
 function normalizeMetar(raw: RawMetar): NormalizedMetar {
   const clouds = normalizeClouds(raw.clouds);
-  const visib =
-    raw.visib == null ? 'unknown' : typeof raw.visib === 'string' ? raw.visib : String(raw.visib);
 
   return {
     station_id: raw.icaoId,
@@ -316,7 +331,8 @@ function normalizeMetar(raw: RawMetar): NormalizedMetar {
       speed_kt: raw.wspd ?? null,
       gust_kt: raw.wgst ?? null,
     },
-    visibility_sm: visib,
+    visibility_sm: prevailingVisibility(raw),
+    remarks_decoded: metarRemarks(raw),
     // ceiling_ft and ceiling_type are one measurement — a height is meaningless
     // without knowing whether it was measured or seen up into an obscuration.
     ...computeCeiling(clouds, verticalVisibilityFeet(raw.vertVis)),
@@ -443,9 +459,10 @@ function normalizeTaf(raw: RawTaf): NormalizedTaf {
     /^\s*(?:TAF\s+)?(?:(AMD|COR)\s+)?([A-Z0-9]{4})\s+\d{6}Z\s+\d{4}\/\d{4}(?=\s|$)/.exec(
       raw.rawTAF,
     );
+  const remarks = strOrNull(raw.remarks);
   return {
-    amended: header?.[2] === raw.icaoId ? header[1] === 'AMD' : null,
-    remarks: strOrNull(raw.remarks),
+    amended: remarks === 'AMD' || (header?.[2] === raw.icaoId ? header[1] === 'AMD' : null),
+    remarks,
     station_id: raw.icaoId,
     name: raw.name ?? raw.icaoId,
     issued_at: raw.issueTime,
@@ -537,19 +554,6 @@ function isFabricatedIcingLayer(intensity: string): boolean {
   return /[a-z]+$/.test(intensity);
 }
 
-/** Upstream encodes an unreported PIREP cloud base or top as 0, not null. */
-function pirepCloudAltitude(value: number | null): number | null {
-  return value == null || value === 0 ? null : value;
-}
-
-/**
- * Sky-clear covers, which state that there is no layer and so have no extent
- * to report. AWC nonetheless decodes `/SK SKC` with a base borrowed from the
- * report's altitude (or the top of the layer beneath it) and a top of 60000,
- * the same synthesis decision 20 drops from icing; `CLR` arrives as `0/0`.
- */
-const SKY_CLEAR_COVERS = new Set(['SKC', 'CLR']);
-
 /**
  * Wind aloft, from AWC's decode of a PIREP `/WV` group or an AIREP's
  * `dddfffKT` group. Upstream fills both fields or neither — a gust-suffixed
@@ -607,28 +611,10 @@ function normalizePirep(raw: RawPirep): NormalizedPirep {
     });
   }
 
-  // Clouds — a layer with neither base nor top (CLR, SKC, VMC, IMC) still
-  // carries its cover, so keep it rather than filtering it away. A sky-clear
-  // cover publishes no bounds whatever upstream attached to it.
-  const clouds =
-    raw.clouds && raw.clouds.length > 0
-      ? raw.clouds.map((c) =>
-          SKY_CLEAR_COVERS.has(c.cover)
-            ? { cover: c.cover, base_ft: null, top_ft: null }
-            : {
-                cover: c.cover,
-                base_ft: pirepCloudAltitude(c.base),
-                top_ft: pirepCloudAltitude(c.top),
-              },
-        )
-      : null;
-
-  const visib =
-    raw.visib == null
-      ? null
-      : typeof raw.visib === 'number'
-        ? raw.visib
-        : Number(raw.visib) || null;
+  const distance = raw.visib == null || String(raw.visib).trim() === '' ? null : Number(raw.visib);
+  const visib = Number.isFinite(distance) ? distance : null;
+  const unrestricted =
+    visib === 99 && /\/WX\s*FV99SM(?=\s|\/|$)/.test(raw.rawOb.split('/RM', 1)[0] ?? '');
 
   return {
     observed_at: new Date(raw.obsTime * 1000).toISOString(),
@@ -640,8 +626,9 @@ function normalizePirep(raw: RawPirep): NormalizedPirep {
     pirep_type: raw.pirepType ?? 'PIREP',
     turbulence,
     icing,
-    clouds,
-    visibility_sm: visib,
+    clouds: pirepClouds(raw),
+    visibility_sm: unrestricted ? null : visib,
+    visibility_unrestricted: visib == null ? null : unrestricted,
     temp_c: raw.temp ?? null,
     wind: pirepWind(raw),
     // `wxString` is AWC's decode of the `/WX` group, never of `/RM`, and takes
@@ -665,6 +652,7 @@ function normalizeStation(raw: RawStationInfo): NormalizedStation {
     country: raw.country ?? '',
     data_types: [...(raw.siteType ?? [])],
     magnetic_declination: null,
+    runways: null,
   };
 }
 
@@ -740,13 +728,22 @@ type WeatherLocation = {
 function weatherLocation({ stationIds, bbox, state }: WeatherLocation): string {
   if (stationIds?.length) return `ids=${encodeURIComponent(stationIds.join(','))}`;
   if (state) return `ids=${encodeURIComponent(`@${state}`)}`;
-  if (bbox) return `bbox=${bbox.minLat},${bbox.minLon},${bbox.maxLat},${bbox.maxLon}`;
+  if (bbox) return `bbox=${awcBbox(bbox)}`;
   throw serviceUnavailable('A station list, bounding box or state is required.');
 }
 
 // ---------------------------------------------------------------------------
 // Service class
 // ---------------------------------------------------------------------------
+
+const PositionSchema = z.object({
+  id: z.string(),
+  icaoId: z.string().nullish(),
+  lat: z.number().min(-90).max(90),
+  lon: z.number().min(-180).max(180),
+  state: z.string().nullish(),
+  country: z.string().nullish(),
+});
 
 /** Aviation Weather Center (AWC) Data API service. */
 export class AviationWeatherService {
@@ -879,6 +876,30 @@ export class AviationWeatherService {
     return raw.map(normalizeTaf);
   }
 
+  /** One history probe. The walk owns the request budget, so never retry a probe. */
+  async fetchTafSnapshot(
+    stationId: string,
+    anchor: string,
+    time: 'issue' | 'valid',
+    ctx: Context,
+  ): Promise<NormalizedTaf[]> {
+    const url = `${this.baseUrl}/taf?ids=${encodeURIComponent(stationId)}&format=json${historyQuery(anchor)}&time=${time}`;
+    const raw = await this.fetchJson<RawTaf[]>(url, ctx, true, this.timeoutMs, false);
+    if (
+      !Array.isArray(raw) ||
+      raw.some(
+        (row) =>
+          row?.icaoId !== stationId ||
+          !Number.isFinite(Date.parse(row.issueTime)) ||
+          !Number.isFinite(row.validTimeFrom) ||
+          !Number.isFinite(row.validTimeTo),
+      )
+    ) {
+      throw serviceUnavailable('AWC returned an invalid TAF snapshot.');
+    }
+    return raw.map(normalizeTaf);
+  }
+
   /**
    * Fetch PIREPs inside a nautical-mile station circle or an explicit bbox.
    * Resolve the primary stationinfo position without magnetic enrichment.
@@ -901,7 +922,8 @@ export class AviationWeatherService {
       hours: number;
       asOf?: string;
       level?: number;
-      minIntensity?: 'lgt' | 'mod' | 'sev';
+      minIntensity?: keyof typeof lowerIntensity;
+      onSupplementUnavailable?: () => void;
       onCandidateRows?: (rows: number, capped: boolean, draws: number) => void;
       onRadiusUnavailable?: () => void;
     },
@@ -916,6 +938,7 @@ export class AviationWeatherService {
       requestAbort.signal,
     ]);
     const context = { ...ctx, signal };
+    const radiusNm = params.distanceNm ?? 100;
     let center: NormalizedStation | undefined;
     let boxes = !params.stationId && params.bbox ? [params.bbox] : [];
     const urls: string[] = [];
@@ -939,15 +962,16 @@ export class AviationWeatherService {
             (error === lookupSignal.reason ||
               (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)))) ||
           (error instanceof McpError &&
-            [
-              JsonRpcErrorCode.InvalidParams,
-              JsonRpcErrorCode.ServiceUnavailable,
-              JsonRpcErrorCode.Timeout,
-              JsonRpcErrorCode.RateLimited,
-              JsonRpcErrorCode.NotFound,
-              JsonRpcErrorCode.Unauthorized,
-              JsonRpcErrorCode.Forbidden,
-            ].includes(error.code));
+            (error.data?.errorSource === 'FetchHttpError' ||
+              [
+                JsonRpcErrorCode.InvalidParams,
+                JsonRpcErrorCode.ServiceUnavailable,
+                JsonRpcErrorCode.Timeout,
+                JsonRpcErrorCode.RateLimited,
+                JsonRpcErrorCode.NotFound,
+                JsonRpcErrorCode.Unauthorized,
+                JsonRpcErrorCode.Forbidden,
+              ].includes(error.code)));
         if (!operational) throw error;
       }
       const station = Array.isArray(stations)
@@ -963,7 +987,7 @@ export class AviationWeatherService {
         Math.abs(station.lon) <= 180
       ) {
         center = normalizeStation(station);
-        const radius = (params.distanceNm ?? 100) / EARTH_RADIUS_NM;
+        const radius = radiusNm / EARTH_RADIUS_NM;
         const lat = (center.lat * Math.PI) / 180;
         const minLat = Math.max(-90, ((lat - radius) * 180) / Math.PI);
         const maxLat = Math.min(90, ((lat + radius) * 180) / Math.PI);
@@ -988,17 +1012,10 @@ export class AviationWeatherService {
                     { minLat, minLon: -180, maxLat, maxLon: maxLon - 360 },
                   ]
                 : [{ minLat, minLon, maxLat, maxLon }];
-        /** Full double precision is rejected by AWC; accepted outward rounding preserves enclosure. */
-        boxes = boxes.map((box) => ({
-          minLat: Math.floor(box.minLat * 10_000) / 10_000,
-          minLon: Math.floor(box.minLon * 10_000) / 10_000,
-          maxLat: Math.ceil(box.maxLat * 10_000) / 10_000,
-          maxLon: Math.ceil(box.maxLon * 10_000) / 10_000,
-        }));
       } else {
         params.onRadiusUnavailable?.();
         urls.push(
-          `${this.baseUrl}/pirep?id=${encodeURIComponent(stationId)}&format=json&distance=${params.distanceNm ?? 100}&age=${params.hours}`,
+          `${this.baseUrl}/pirep?id=${encodeURIComponent(stationId)}&format=json&distance=${radiusNm}&age=${params.hours}`,
         );
       }
     } else if (!params.bbox) {
@@ -1006,12 +1023,14 @@ export class AviationWeatherService {
     }
     urls.push(
       ...boxes.map(
-        ({ minLat, minLon, maxLat, maxLon }) =>
-          `${this.baseUrl}/pirep?bbox=${minLat},${minLon},${maxLat},${maxLon}&format=json&age=${params.hours}`,
+        (box) =>
+          `${this.baseUrl}/pirep?bbox=${awcBbox(box, center ? 4 : 6)}&format=json&age=${params.hours}`,
       ),
     );
     // FL000 is a real centre, so the level check is against null, not falsiness.
-    const filters = `${params.level != null ? `&level=${params.level}` : ''}${params.minIntensity ? `&inten=${params.minIntensity}` : ''}${date}`;
+    const { minIntensity } = params;
+    const filters = (intensity: typeof minIntensity) =>
+      `${params.level != null ? `&level=${params.level}` : ''}${intensity ? `&inten=${intensity}` : ''}${date}`;
     ctx.log.debug('Fetching PIREPs', {
       stationId: params.stationId,
       hasBbox: !!params.bbox,
@@ -1020,16 +1039,53 @@ export class AviationWeatherService {
       flightLevel: params.level,
       minIntensity: params.minIntensity,
     });
-    const draws = await Promise.all(
-      urls.map(async (url) => {
-        try {
-          return await this.fetchJson<RawPirep[]>(url + filters, context, false, deadlineMs);
-        } catch (error) {
-          requestAbort.abort(error);
-          throw error;
-        }
-      }),
+    const primary = urls.map((url) =>
+      this.fetchJson<RawPirep[]>(url + filters(minIntensity), context, false, deadlineMs),
     );
+    // Run all lower floors concurrently with the requested draws, without retries.
+    const supplements = minIntensity
+      ? urls.map(async (url) => {
+          const supplementSignal = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+          try {
+            const rows = await this.fetchJson<RawPirep[]>(
+              url + filters(lowerIntensity[minIntensity]),
+              { ...ctx, signal: supplementSignal },
+              true,
+              3_000,
+              false,
+            );
+            supplementSignal.throwIfAborted();
+            if (!Array.isArray(rows))
+              throw serviceUnavailable('AWC returned an invalid supplemental PIREP response.');
+            return rows;
+          } catch (error) {
+            signal.throwIfAborted();
+            // AWC can reject the lower floor independently of the requested query.
+            const unavailable =
+              error instanceof McpError &&
+              (typeof error.data?.status === 'number' ||
+                [
+                  JsonRpcErrorCode.Timeout,
+                  JsonRpcErrorCode.ServiceUnavailable,
+                  JsonRpcErrorCode.RateLimited,
+                  JsonRpcErrorCode.NotFound,
+                  JsonRpcErrorCode.Unauthorized,
+                  JsonRpcErrorCode.Forbidden,
+                ].includes(error.code));
+            if (!supplementSignal.aborted && !unavailable) throw error;
+            params.onSupplementUnavailable?.();
+            return [];
+          }
+        })
+      : [];
+    let draws: RawPirep[][];
+    try {
+      draws = await Promise.all([...primary, ...supplements]);
+    } catch (error) {
+      requestAbort.abort(error);
+      ctx.signal.throwIfAborted();
+      throw error;
+    }
     signal.throwIfAborted();
     const pages = draws.map((draw) => (Array.isArray(draw) ? draw : []));
     params.onCandidateRows?.(
@@ -1037,43 +1093,39 @@ export class AviationWeatherService {
       pages.some((page) => isUpstreamCapped(page.length)),
       pages.length,
     );
-    const reports = pages.flat();
-    const unique =
-      pages.length > 1
-        ? [
-            ...new Map(
-              reports.map((report) => [
-                JSON.stringify([
-                  report.rawOb,
-                  report.obsTime,
-                  report.lat,
-                  report.lon,
-                  report.icaoId,
-                ]),
-                report,
-              ]),
-            ).values(),
-          ]
-        : reports;
-    const origin = center;
-    return unique
-      .filter((report) => {
-        if (!origin) return true;
-        const dLat = ((report.lat - origin.lat) * Math.PI) / 180;
-        const dLon = ((report.lon - origin.lon) * Math.PI) / 180;
-        const a =
-          Math.sin(dLat / 2) ** 2 +
-          Math.cos((origin.lat * Math.PI) / 180) *
-            Math.cos((report.lat * Math.PI) / 180) *
-            Math.sin(dLon / 2) ** 2;
-        const radiusNm = params.distanceNm ?? 100;
-        // Roundoff at an exact boundary must not turn inclusion into exclusion.
-        return (
-          2 * EARTH_RADIUS_NM * Math.asin(Math.min(1, Math.sqrt(a))) <=
-          radiusNm + 4 * Number.EPSILON * radiusNm
-        );
-      })
-      .map(normalizePirep);
+    const seen = new Set<string>();
+    const reports: NormalizedPirep[] = [];
+    for (const [index, page] of pages.entries()) {
+      for (const raw of page) {
+        if (index >= primary.length && !SupplementalPirepSchema.safeParse(raw).success) {
+          params.onSupplementUnavailable?.();
+          continue;
+        }
+        const key =
+          pages.length > 1
+            ? JSON.stringify([raw.rawOb, raw.obsTime, raw.lat, raw.lon, raw.icaoId])
+            : undefined;
+        if (key && seen.has(key)) continue;
+        const report = normalizePirep(raw);
+        if (index >= primary.length && minIntensity && !meetsIntensity(report, minIntensity))
+          continue;
+        if (key) seen.add(key);
+        reports.push(report);
+      }
+    }
+    if (!center) return reports;
+    const { lat, lon } = center;
+    const cosLat = Math.cos((lat * Math.PI) / 180);
+    // Roundoff at an exact boundary must not turn inclusion into exclusion.
+    const inclusiveRadiusNm = radiusNm + 4 * Number.EPSILON * radiusNm;
+    return reports.filter((report) => {
+      const dLat = ((report.lat - lat) * Math.PI) / 180;
+      const dLon = ((report.lon - lon) * Math.PI) / 180;
+      const a =
+        Math.sin(dLat / 2) ** 2 +
+        cosLat * Math.cos((report.lat * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+      return 2 * EARTH_RADIUS_NM * Math.asin(Math.min(1, Math.sqrt(a))) <= inclusiveRadiusNm;
+    });
   }
 
   /**
@@ -1102,6 +1154,32 @@ export class AviationWeatherService {
     );
   }
 
+  /** Look up forecast positions in a single batch without alias expansion or airport enrichment. */
+  async fetchStationPositions(ids: string[], ctx: Context) {
+    const requested = new Set(ids.map((id) => id.toUpperCase()));
+    const raw = await this.fetchJson<unknown>(
+      `${this.baseUrl}/stationinfo?ids=${encodeURIComponent([...requested].join(','))}&format=json`,
+      ctx,
+      true,
+      10_000,
+    );
+    if (!Array.isArray(raw)) throw serviceUnavailable('AWC returned an unreadable station list.');
+    const positions = new Map<
+      string,
+      { lat: number; lon: number; state: string | null; country: string | null }
+    >();
+    for (const item of raw) {
+      const row = PositionSchema.safeParse(item);
+      if (!row.success) continue;
+      const { id, icaoId, lat, lon, state, country } = row.data;
+      for (const key of [id.toUpperCase(), icaoId?.toUpperCase()]) {
+        if (key && requested.has(key))
+          positions.set(key, { lat, lon, state: state ?? null, country: country ?? null });
+      }
+    }
+    return positions;
+  }
+
   /**
    * Fetch station info by ICAO IDs, bbox, or US state.
    *
@@ -1115,7 +1193,7 @@ export class AviationWeatherService {
       bbox?: { minLat: number; minLon: number; maxLat: number; maxLon: number };
       state?: string;
       onAliasLookupUnavailable?: (codes: string[]) => void;
-      onMagneticDeclinationUnavailable?: () => void;
+      onAirportUnavailable?: () => void;
     },
     ctx: Context,
   ): Promise<NormalizedStation[]> {
@@ -1125,8 +1203,7 @@ export class AviationWeatherService {
       const ids = params.stationIds.join(',');
       url = `${this.baseUrl}/stationinfo?ids=${encodeURIComponent(ids)}&format=json`;
     } else if (params.bbox) {
-      const { minLat, minLon, maxLat, maxLon } = params.bbox;
-      url = `${this.baseUrl}/stationinfo?bbox=${minLat},${minLon},${maxLat},${maxLon}&format=json`;
+      url = `${this.baseUrl}/stationinfo?bbox=${awcBbox(params.bbox)}&format=json`;
     } else if (params.state) {
       const stateUpper = params.state.toUpperCase();
       if (!isSupportedState(stateUpper)) {
@@ -1172,12 +1249,12 @@ export class AviationWeatherService {
       ctx,
       params.onAliasLookupUnavailable,
     );
-    return enrichStationMagneticDeclination(
+    return enrichStationAirports(
       resolved,
       this.baseUrl,
       this.timeoutMs,
       ctx,
-      params.onMagneticDeclinationUnavailable,
+      params.onAirportUnavailable,
     );
   }
 
@@ -1201,7 +1278,7 @@ export class AviationWeatherService {
     if (!codes.size) return stations;
 
     // Keep the optional alias wait inside the default 60-second MCP budget
-    // after stationinfo's 45-second default deadline and 3 seconds for airport variation.
+    // after stationinfo's 45-second default deadline and 3 seconds for airport enrichment.
     const budget = AbortSignal.timeout(10_000);
     const signal = AbortSignal.any([ctx.signal, budget]);
     let rows: RawStationInfo[];
@@ -1213,11 +1290,12 @@ export class AviationWeatherService {
       const unavailable =
         (budget.aborted && error === budget.reason) ||
         (error instanceof McpError &&
-          [
-            JsonRpcErrorCode.ServiceUnavailable,
-            JsonRpcErrorCode.RateLimited,
-            JsonRpcErrorCode.Timeout,
-          ].includes(error.code));
+          (error.data?.errorSource === 'FetchHttpError' ||
+            [
+              JsonRpcErrorCode.ServiceUnavailable,
+              JsonRpcErrorCode.RateLimited,
+              JsonRpcErrorCode.Timeout,
+            ].includes(error.code)));
       if (!unavailable) throw error;
       if (!onUnavailable) throw error;
       onUnavailable([...codes.values()]);

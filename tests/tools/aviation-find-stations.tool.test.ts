@@ -36,6 +36,7 @@ beforeEach(() => {
 
 const ksea: NormalizedStation = {
   magnetic_declination: null,
+  runways: null,
   id: 'KSEA',
   icao_id: 'KSEA',
   iata_id: 'SEA',
@@ -51,6 +52,7 @@ const ksea: NormalizedStation = {
 
 const kbfi: NormalizedStation = {
   magnetic_declination: null,
+  runways: null,
   id: 'KBFI',
   icao_id: 'KBFI',
   iata_id: null,
@@ -71,6 +73,7 @@ const kbfi: NormalizedStation = {
  */
 const wasd2: NormalizedStation = {
   magnetic_declination: null,
+  runways: null,
   id: 'WASD2',
   icao_id: null,
   iata_id: null,
@@ -107,6 +110,7 @@ const k2s8: NormalizedStation = {
 /** Akutan, AK — AWC carries no elevation for it, so the height is unknown. */
 const kkqa: NormalizedStation = {
   magnetic_declination: null,
+  runways: null,
   id: 'KKQA',
   icao_id: 'KKQA',
   iata_id: null,
@@ -1628,7 +1632,7 @@ describe('aviationFindStations request limit', () => {
 describe('aviationFindStations size notice', () => {
   const box = { minLat: 32, minLon: -124, maxLat: 42, maxLon: -114 };
   /** The station count above which a call that set no limit is told about it. */
-  const THRESHOLD = 110;
+  const THRESHOLD = 100;
 
   /** Distinct stations in reverse identifier order, so any reordering shows. */
   function page(count: number, state = 'CA'): NormalizedStation[] {

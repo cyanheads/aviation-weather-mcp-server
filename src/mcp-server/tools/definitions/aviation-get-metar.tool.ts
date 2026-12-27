@@ -18,6 +18,7 @@ import { getAviationWeatherService } from '@/services/aviation-weather/aviation-
 import { AWC_MAX_ROWS, isUpstreamCapped } from '@/services/aviation-weather/awc-limits.js';
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
 import { HistoryAnchorSchema } from '@/services/aviation-weather/history-anchor.js';
+import { MetarRemarksSchema } from '@/services/aviation-weather/metar-remarks.js';
 import { isSupportedState } from '@/services/aviation-weather/supported-states.js';
 import type { NormalizedMetar } from '@/services/aviation-weather/types.js';
 
@@ -59,7 +60,30 @@ function measurement(value: number | null, unit: string): string {
 
 /** Prevailing visibility with its unit, or an explicit unreported state. */
 function visibility(sm: string): string {
+  if (sm.startsWith('<')) return `less than ${sm.slice(1)} sm`;
   return sm === 'unknown' ? 'not reported' : `${sm} sm`;
+}
+
+/** Trace is a coded reading, distinct from zero or measurable precipitation. */
+function remarks(r: NonNullable<NormalizedMetar['remarks_decoded']>): string {
+  const readings: string[] = [];
+  if (r.sea_level_pressure_hpa != null)
+    readings.push(`sea-level pressure ${r.sea_level_pressure_hpa} hPa`);
+  const change = r.pressure_tendency_3h_hpa;
+  if (change != null) readings.push(`3h pressure change ${change > 0 ? '+' : ''}${change} hPa`);
+  for (const hours of [6, 24] as const) {
+    for (const kind of ['max', 'min'] as const) {
+      const value = r[`temp_${kind}_${hours}h_c`];
+      if (value != null) readings.push(`${hours}h ${kind} ${value}°C`);
+    }
+  }
+  for (const hours of [1, 3, 6, 24] as const) {
+    const value = r[`precip_${hours}h_in`];
+    if (value != null)
+      readings.push(`precipitation ${hours}h ${value === 0.005 ? 'trace' : `${value} in`}`);
+  }
+  if (r.snow_depth_in != null) readings.push(`snow depth ${r.snow_depth_in} in`);
+  return readings.join(' | ');
 }
 
 /**
@@ -79,7 +103,7 @@ function wind({ direction_deg, speed_kt, gust_kt }: NormalizedMetar['wind']): st
 /**
  * Render the ceiling with its kind.
  *
- * A null height carries two meanings and they are not the same claim. Where no
+ * An absent sky report leaves the ceiling unknown. In a reported sky where no
  * broken, overcast, or obscuration layer was reported the reading is "none" —
  * never "clear", which would assert a sky state the observation does not
  * support, since few and scattered layers can sit above a station with no
@@ -100,8 +124,10 @@ function ceiling(
   ft: number | null,
   type: 'measured' | 'indefinite' | null,
   skyCondition: string | null,
+  layers: number,
 ): string {
   if (ft == null) {
+    if (!layers && skyCondition == null) return 'not reported';
     return skyCondition === OBSCURATION_COVER
       ? 'not determinable — sky obscured, no vertical visibility reported'
       : 'none';
@@ -198,7 +224,7 @@ function categoryNotice(
  * framework's 24,000-byte overflow budget at the heaviest measured per-station
  * cost — see decision 36 in docs/design.md.
  */
-const SIZE_NOTICE_THRESHOLD = 40;
+const SIZE_NOTICE_THRESHOLD = 30;
 
 /**
  * The size lever, for a survey that is large only because the call set no
@@ -336,16 +362,17 @@ export const aviationGetMetar = tool('aviation_get_metar', {
                   .describe('Gust speed in knots, or null if no gusts reported.'),
               })
               .describe('Wind conditions at the station.'),
+            remarks_decoded: MetarRemarksSchema,
             visibility_sm: z
               .string()
               .describe(
-                'Prevailing visibility in statute miles (e.g., "10+", "3", "1/2"), or the string "unknown" when the observation carried no visibility group. "unknown" is not a measurement and carries no unit.',
+                'Prevailing visibility in statute miles (e.g., "10+", "3", "1/2", "<0.25" for M1/4SM), or "unknown" when unreported. "unknown" is not a measurement and carries no unit.',
               ),
             ceiling_ft: z
               .number()
               .nullable()
               .describe(
-                'Ceiling in feet AGL — the lowest broken, overcast, or obscuration layer. Per FAA AIM 7-1-29 the ceiling is the lowest broken or overcast layer, or the vertical visibility into an obscuration; few and scattered layers are never ceilings. Null in two cases that are not the same: the observation reported no such layer, or it reported an obscuration whose vertical visibility the station could not determine (a VV/// group), where the ceiling exists and only its height is missing. A sky_condition of OVX marks the second.',
+                'Ceiling in feet AGL, the lowest broken or overcast layer or vertical visibility into an obscuration. Null with sky_condition OVX means the height could not be determined (VV///). Null with empty clouds and null sky_condition means no sky report. Otherwise a null height means no ceiling, including FEW or SCT alone.',
               ),
             ceiling_type: z
               .enum(['measured', 'indefinite'])
@@ -569,7 +596,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
       .string()
       .optional()
       .describe(
-        'Guidance for a capped draw, narrowed survey, or named lookup with missing stations. Surveys returning more than 40 stations with no limit also get size guidance.',
+        `Guidance for a capped draw, narrowed survey, or named lookup with missing stations. Surveys returning more than ${SIZE_NOTICE_THRESHOLD} stations with no limit also get size guidance.`,
       ),
   },
 
@@ -822,7 +849,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
 
       lines.push(`**Wind:** ${wind(obs.wind)}`);
       lines.push(
-        `**Visibility:** ${visibility(obs.visibility_sm)} | **Ceiling:** ${ceiling(obs.ceiling_ft, obs.ceiling_type, obs.sky_condition)}`,
+        `**Visibility:** ${visibility(obs.visibility_sm)} | **Ceiling:** ${ceiling(obs.ceiling_ft, obs.ceiling_type, obs.sky_condition, obs.clouds.length)}`,
       );
       if (obs.present_weather) {
         lines.push(
@@ -844,6 +871,7 @@ export const aviationGetMetar = tool('aviation_get_metar', {
         )}`,
       );
 
+      if (obs.remarks_decoded) lines.push(`**Decoded remarks:** ${remarks(obs.remarks_decoded)}`);
       lines.push(`**Raw METAR:** \`${obs.raw_metar}\``);
       lines.push('');
     }

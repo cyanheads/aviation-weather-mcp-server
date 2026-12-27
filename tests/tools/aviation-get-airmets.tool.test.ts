@@ -576,6 +576,31 @@ it('distinguishes HTTP 204, an empty FeatureCollection and malformed HTTP 200 []
   expect(textOf(malformed)).toContain(failure.message);
 });
 
+it('offers paging only above the unlimited AIRMET threshold', async () => {
+  feeds.gairmet = () =>
+    Response.json(
+      Array.from({ length: 41 }, (_, index) => ({
+        ...conus,
+        tag: String(index),
+        forecastHour: 0,
+      })),
+    );
+  const result = await call({ product: 'gairmet' });
+  expect(result.structuredContent).toMatchObject({
+    total: 41,
+    notice: expect.stringMatching(/41 AIRMETs.*limit.*offset.*hazard.*bbox/),
+  });
+  expect(result.structuredContent).toMatchObject({
+    notice: expect.not.stringContaining('product'),
+  });
+  expect(textOf(result)).toContain('41 AIRMETs');
+  for (const input of [{ offset: 1 }, { limit: 41 }]) {
+    const control = await call({ product: 'gairmet', ...input });
+    expect(control.structuredContent).toMatchObject({ total: 41 });
+    expect(textOf(control)).not.toContain('To page');
+  }
+});
+
 it('reports a raw cap independently of paging and an offset beyond the available draw', async () => {
   feeds.gairmet = () =>
     Response.json(
