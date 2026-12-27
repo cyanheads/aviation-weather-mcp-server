@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-27
+
+GFS winds and temperatures aloft, regional aviation forecasts, TAF history, runway data and decoded weather reports
+
 ## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-19
 
 Historical AIRMETs and partial station batches

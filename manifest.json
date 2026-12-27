@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "aviation-weather-mcp-server",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "NWS METARs, TAFs, PIREPs, SIGMETs, CWAs, AIRMETs, area forecasts and GFS winds aloft.",
   "author": { "name": "cyanheads" },
   "repository": {

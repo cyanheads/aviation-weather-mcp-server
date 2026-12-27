@@ -1,6 +1,6 @@
 # aviation-weather-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 18:15:17
+Generated on: 2026-12-27 18:18:40
 
 ```text
 aviation-weather-mcp-server/
@@ -32,6 +32,7 @@ aviation-weather-mcp-server/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
 │   ├── 0.8.x/
+│   ├── 0.9.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
