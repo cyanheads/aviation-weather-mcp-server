@@ -11,6 +11,7 @@ import {
   clampResultLimit,
   continuationNotice,
   pageResults,
+  pageSizeNotice,
 } from '@/mcp-server/tools/result-page.js';
 import { stationArray, stationBatch } from '@/mcp-server/tools/station-batch.js';
 import { getAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
@@ -18,6 +19,7 @@ import { AWC_MAX_ROWS, isUpstreamCapped } from '@/services/aviation-weather/awc-
 import { isBboxOrdered } from '@/services/aviation-weather/bbox.js';
 import { HistoryAnchorSchema } from '@/services/aviation-weather/history-anchor.js';
 import { isSupportedState } from '@/services/aviation-weather/supported-states.js';
+import { tafHistory } from '@/services/aviation-weather/taf-history.js';
 
 /**
  * Change indicators that amend a prevailing forecast rather than replacing it.
@@ -26,6 +28,10 @@ import { isSupportedState } from '@/services/aviation-weather/supported-states.j
  * the same absent element means the forecast simply did not state one.
  */
 const AMENDING_CHANGE_TYPES = new Set(['TEMPO', 'PROB', 'BECMG']);
+const TAF_RECOVERY =
+  'Check data_types from aviation_find_stations for TAF capability. Use bbox around the airport to look for other reporting stations.';
+const REGIONAL_GUIDANCE =
+  ' For regional context within NWS coverage, call aviation_get_area_forecast with one missing station_id at a time. Keep the terminal forecast gap explicit.';
 
 /** How a period with neither layers nor a sky-condition group reads. */
 function unamendedCloudReading(changeType: string | null): string {
@@ -205,7 +211,7 @@ const ForecastPeriodSchema = z
 export const aviationGetTaf = tool('aviation_get_taf', {
   title: 'Get Terminal Aerodrome Forecast (TAF)',
   description:
-    'Get Terminal Aerodrome Forecasts (TAFs) for up to 4 distinct named stations per lookup, an area bounding box, or a US state or DC. Returns forecast periods, winds, wind shear, visibility, weather, cloud layers, vertical visibility, and raw TAFs. Check each forecast’s validity window for the time of interest. Use aviation_find_stations to check station forecast capability.',
+    'Get Terminal Aerodrome Forecasts (TAFs) for up to 4 distinct named stations per lookup, an area bounding box, or a US state or DC. For named history, hours returns available issuances newest first per station plus the forecast valid at the start. Check gaps and continuations after the shared 40-request or 45-second limit. Returns forecast periods, winds, wind shear, visibility, weather, cloud layers, vertical visibility, and raw TAFs. Check each forecast’s validity window for the time of interest. Use aviation_find_stations to check station forecast capability.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     station_ids: stationArray(
@@ -265,6 +271,18 @@ export const aviationGetTaf = tool('aviation_get_taf', {
       .describe(
         'Zero-based survey start ordered by station ID, issue time descending, then raw bulletin.',
       ),
+    hours: z
+      .number()
+      .int()
+      .min(1)
+      .max(30)
+      .optional()
+      .describe(
+        'Named stations only. Hours of issuance history ending at as_of or now. Omit for a single snapshot.',
+      ),
+    window_start: HistoryAnchorSchema.optional().describe(
+      'Exact UTC continuation start. Use with station_ids and as_of instead of hours, up to 30 hours before as_of.',
+    ),
     as_of: HistoryAnchorSchema.optional().describe(
       'Historical issuance reference as YYYY-MM-DDTHH:mm:ssZ or YYYY-MM-DDTHH:mm:ss.sssZ within the previous 30 days. Check the returned validity window separately. Omit for current forecasts.',
     ),
@@ -284,7 +302,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
               .boolean()
               .nullable()
               .describe(
-                'Whether the recognizable bulletin header carries AMD. Null when the header cannot be classified.',
+                'True for a recognizable AMD header or an exact trimmed AMD remark. Otherwise false for recognizable headers and null for unclassified headers.',
               ),
             remarks: z
               .string()
@@ -309,6 +327,18 @@ export const aviationGetTaf = tool('aviation_get_taf', {
       .describe('TAF products returned for the selected stations or survey.'),
   }),
   errors: [
+    {
+      reason: 'history_requires_stations',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A survey requested issuance history.',
+      recovery: 'Provide station_ids instead of bbox or state for history.',
+    },
+    {
+      reason: 'invalid_history_window',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'window_start conflicts with hours, lacks as_of or falls outside the continuation interval.',
+      recovery: 'Use window_start with as_of up to 30 hours later and omit hours.',
+    },
     {
       reason: 'missing_location',
       code: JsonRpcErrorCode.ValidationError,
@@ -366,12 +396,34 @@ export const aviationGetTaf = tool('aviation_get_taf', {
       // Most airports issue no TAF at all, so a miss is an ordinary answer to
       // the lookup rather than an incident.
       severity: 'notice',
-      recovery:
-        'Check data_types from aviation_find_stations for TAF capability. Use bbox around the airport to look for other reporting stations.',
+      recovery: TAF_RECOVERY,
     },
   ],
 
   enrichment: {
+    window_start: z.string().optional().describe('Inclusive history start in UTC.'),
+    window_end: z
+      .string()
+      .optional()
+      .describe('Inclusive history end in UTC, fixed for the entire batch.'),
+    gaps: z
+      .array(z.string().describe('Station ID with uncertain history coverage.'))
+      .optional()
+      .describe('Stations with unresolved gaps, including retention cutoffs.'),
+    continuations: z
+      .array(
+        z
+          .object({
+            station_ids: z
+              .array(z.string().describe('Station ID.'))
+              .describe('One unfinished station.'),
+            as_of: z.string().describe('Last unexamined UTC reference.'),
+            window_start: z.string().describe('Original inclusive UTC start.'),
+          })
+          .describe('Pass this object back to aviation_get_taf.'),
+      )
+      .optional()
+      .describe('Exact retry inputs for unfinished stations including those not yet started.'),
     nextOffset: z
       .number()
       .int()
@@ -417,7 +469,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
       .boolean()
       .optional()
       .describe(
-        'True when an ID was deferred or a requested station produced no forecast. False affirms the result covers every requested station, so full coverage is distinguishable from a short batch rather than being inferred from the count.',
+        'True for deferred or missing stations, unfinished history or unresolved gaps. False means all requested stations returned forecasts without known gaps.',
       ),
     missing: z
       .array(z.string().describe('A requested ICAO station ID that produced no forecast.'))
@@ -427,11 +479,15 @@ export const aviationGetTaf = tool('aviation_get_taf', {
       .string()
       .optional()
       .describe(
-        'Guidance about missing named stations, a capped survey, or a survey limited by the caller.',
+        'Guidance for missing named stations, capped or limited surveys, and surveys returning more than 10 forecasts without a limit.',
       ),
   },
 
   enrichmentTrailer: {
+    window_start: { label: 'History start' },
+    window_end: { label: 'History end' },
+    gaps: { render: (ids) => `**Unresolved history gaps:** ${ids?.join(', ')}` },
+    continuations: { render: (inputs) => `**Continuations:** ${JSON.stringify(inputs)}` },
     nextOffset: { label: 'Next offset' },
     requested: { render: (ids) => `**Requested:** ${ids?.join(', ')}` },
     returned: { render: (ids) => `**Returned:** ${ids?.join(', ')}` },
@@ -474,6 +530,50 @@ export const aviationGetTaf = tool('aviation_get_taf', {
     if (!location) throw ctx.fail('missing_location', 'Provide station_ids, bbox, or state.');
     ctx.log.info('Fetching TAFs', { location });
     const svc = getAviationWeatherService();
+    const resumedStart = input.window_start ? Date.parse(input.window_start) : undefined;
+    if (input.hours !== undefined || resumedStart !== undefined) {
+      if (!batch)
+        throw ctx.fail('history_requires_stations', 'TAF history requires named stations.');
+      const endMs = asOf ? Date.parse(asOf) : Date.now();
+      let startMs: number;
+      if (
+        resumedStart !== undefined &&
+        asOf &&
+        input.hours === undefined &&
+        resumedStart <= endMs &&
+        endMs - resumedStart <= 30 * 3_600_000
+      ) {
+        startMs = resumedStart;
+      } else if (input.hours !== undefined && resumedStart === undefined) {
+        startMs = endMs - input.hours * 3_600_000;
+      } else {
+        throw ctx.fail('invalid_history_window', 'Invalid TAF continuation interval.');
+      }
+      const { forecasts, gaps, continuations, notice } = await tafHistory(
+        svc,
+        ctx,
+        batch.query,
+        startMs,
+        endMs,
+      );
+      const returned = [...new Set(forecasts.map((f) => f.station_id))];
+      const missing = batch.processed.filter(
+        (id) => !returned.includes(id) && !continuations.some((c) => c.station_ids.includes(id)),
+      );
+      ctx.enrich({
+        requested: batch.requested,
+        returned,
+        ...batch.deferred,
+        window_start: new Date(startMs).toISOString(),
+        window_end: new Date(endMs).toISOString(),
+        partial: !!(batch.retry || gaps.length || continuations.length || missing.length),
+        ...(gaps.length && { gaps }),
+        ...(continuations.length && { continuations }),
+        ...(missing.length && { missing }),
+        notice: `${notice}${missing.length ? ' Check data_types from aviation_find_stations for TAF capability.' : ''}${batch.retry}`,
+      });
+      return { forecasts };
+    }
     const forecasts = asOf
       ? await svc.fetchTaf(location, ctx, asOf)
       : await svc.fetchTaf(location, ctx);
@@ -486,7 +586,11 @@ export const aviationGetTaf = tool('aviation_get_taf', {
         'no_taf_available',
         `No TAF data found for: ${scope}${anchor}${batch?.retry ?? ''}`,
         stationIds
-          ? { stationIds, ...batch?.deferred }
+          ? {
+              stationIds,
+              ...batch?.deferred,
+              ...(!asOf && { recovery: { hint: `${TAF_RECOVERY}${REGIONAL_GUIDANCE}` } }),
+            }
           : {
               ...(state ? { state } : { bbox }),
               recovery: {
@@ -525,6 +629,11 @@ export const aviationGetTaf = tool('aviation_get_taf', {
             : '',
         clampNotice,
         nextOffset === undefined ? null : continuationNotice(nextOffset),
+        limit === undefined && selected.length > 10
+          ? pageSizeNotice(selected.length, 'forecasts', [
+              state ? 'a smaller area by replacing state with bbox' : 'a smaller bbox',
+            ])
+          : null,
       ]
         .filter(Boolean)
         .join(' ');
@@ -554,7 +663,7 @@ export const aviationGetTaf = tool('aviation_get_taf', {
     if (missing.length > 0) {
       ctx.enrich({ missing });
       ctx.enrich.notice(
-        `No forecast returned for ${missing.join(', ')}. Two conditions produce this and the response cannot tell them apart: the ID may not be a known station, or the station may issue no TAFs. Check data_types from aviation_find_stations to confirm TAF capability.${batch.retry}`,
+        `No forecast returned for ${missing.join(', ')}. An ID may be unknown or the station may have no forecast for this time. Check data_types from aviation_find_stations to confirm TAF capability.${asOf ? '' : REGIONAL_GUIDANCE}${batch.retry}`,
       );
     } else if (batch.retry) ctx.enrich.notice(batch.retry.trim());
 

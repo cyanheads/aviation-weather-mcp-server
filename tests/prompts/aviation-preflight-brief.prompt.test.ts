@@ -4,7 +4,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { aviationPreflightBrief } from '@/mcp-server/prompts/definitions/aviation-preflight-brief.prompt.js';
 import { aviationGetPireps } from '@/mcp-server/tools/definitions/aviation-get-pireps.tool.js';
 import { pushablePirepLevel } from '@/services/aviation-weather/awc-limits.js';
@@ -38,6 +38,62 @@ function icaos(count: number): string[] {
 }
 
 describe('aviationPreflightBrief', () => {
+  describe('winds and temperatures aloft', () => {
+    const endpoints = { departure_icao: 'ksea', destination_icao: 'K0S9' };
+    it('requests the exact cruise level over waypoint batches and discloses timing limits', async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-12-27T12:15Z'));
+        const text = await render({
+          ...endpoints,
+          cruise_altitude: '35001',
+          departure_time: '2026-12-27T13:45Z',
+          route_waypoints: Array.from({ length: 11 }, (_, i) => `${i},179.7`).join(';'),
+        });
+        const calls = callLines(text, 'aviation_get_winds_aloft');
+        expect(calls).toHaveLength(2);
+        expect(calls[1]).toContain('"points":[{"lat":10,"lon":179.7}]');
+        for (const call of calls) {
+          expect(call).toContain('"altitudes_ft":[35001]');
+          expect(call).toContain('"valid_at":"2026-12-27T13:45Z"');
+        }
+        expect(text).toContain('pressure altitude');
+        expect(text).toContain('actual valid_at');
+        expect(text).toContain('unresolved');
+        for (const departure_time of [
+          '2026-12-27T11:59Z',
+          '2027-01-01T12:16Z',
+          '2026-02-30T03:00Z',
+        ]) {
+          const outside = await render({ ...endpoints, cruise_altitude: '9500', departure_time });
+          expect(callLines(outside, 'aviation_get_winds_aloft')).toEqual([]);
+          expect(outside).toContain('outside the GFS forecast window');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it.each(['1000', '53000'])(
+      'uses airport samples for %s ft without assuming flight timing',
+      async (cruise_altitude) => {
+        const text = await render({ ...endpoints, cruise_altitude, alternates: 'ks52' });
+        const [call] = callLines(text, 'aviation_get_winds_aloft');
+        expect(call).toContain('"station_ids":["KSEA","K0S9","KS52"]');
+        expect(call).not.toContain('"valid_at"');
+        expect(text).toContain('current guidance only');
+      },
+    );
+    it.each(['', '0', '999', '53001'])(
+      'states the wind coverage gap for %j ft',
+      async (cruise_altitude) => {
+        const text = await render({ ...endpoints, cruise_altitude });
+        expect(callLines(text, 'aviation_get_winds_aloft')).toEqual([]);
+        expect(text.split('**Gaps and uncertainty**')[1]).toContain(
+          'Cruise winds and temperatures unavailable',
+        );
+      },
+    );
+  });
   it.each(['0', '35050'])(
     'forwards explicit cruise altitude %s while retaining the advisory route bbox',
     async (cruise_altitude) => {
@@ -163,6 +219,7 @@ describe('aviationPreflightBrief', () => {
 
     expect(text).toContain('informational purposes only');
     expect(text).toContain('1800wxbrief.com');
+    expect(text).toContain('does not replace a complete preflight briefing');
   });
 
   it('trims whitespace from alternate IDs', async () => {

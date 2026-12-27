@@ -1,6 +1,6 @@
 /**
  * @fileoverview Prompt for a structured preflight weather briefing.
- * Guides the LLM to call METAR, TAF, PIREPs, and advisories in sequence — chunked to
+ * Guides the LLM through airport weather, hazards and cruise winds — chunked to
  * each tool's station limit, bounded to the planned cruise level and route corridor
  * where those were supplied — and to synthesize a weather-risk summary that names the
  * assessments it could not make.
@@ -11,6 +11,12 @@ import { prompt, z } from '@cyanheads/mcp-ts-core';
 import { routeWeatherBoxes } from '@/mcp-server/prompts/route-weather-boxes.js';
 
 import { stationCapacities } from '@/mcp-server/tools/station-batch.js';
+import {
+  windAltitude,
+  windBatchSize,
+  windTime,
+  windWindow,
+} from '@/services/aviation-weather/gfs-winds.js';
 
 /**
  * Half-width of the PIREP altitude band derived from a cruise altitude, in feet.
@@ -149,8 +155,8 @@ function parseWaypoints(value: string): [number, number][] {
   });
 }
 
-function chunk(items: string[], size: number): string[][] {
-  const chunks: string[][] = [];
+function chunk<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
   for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
   return chunks;
 }
@@ -172,9 +178,52 @@ function stationCallBlock(
   return `\`${toolName}\` processes at most ${perCall} stations per call, so split the ${stations.length} airports across ${chunks.length} calls:\n${calls}`;
 }
 
+function cruiseGuidance(
+  altitude: number | undefined,
+  time: string | undefined,
+  waypoints: [number, number][],
+  stations: string[],
+) {
+  if (!windAltitude.safeParse(altitude).success) {
+    const gap =
+      'Cruise winds and temperatures unavailable without a planned altitude of 1000–53000 ft.';
+    return { step: gap, gap };
+  }
+  const window = windWindow(Date.now());
+  if (
+    time &&
+    (!windTime.safeParse(time).success ||
+      Date.parse(time) < window.min ||
+      Date.parse(time) > window.max)
+  ) {
+    const gap =
+      'Cruise winds and temperatures unavailable. Departure time is invalid or outside the GFS forecast window (current UTC hour through now plus 120 hours).';
+    return { step: gap, gap };
+  }
+  const batches = waypoints.length
+    ? chunk(waypoints, windBatchSize).map((batch) => ({
+        points: batch.map(([lat, lon]) => ({ lat, lon })),
+      }))
+    : chunk(stations, windBatchSize).map((station_ids) => ({ station_ids }));
+  const calls = batches.map(
+    (batch) =>
+      `Call \`aviation_get_winds_aloft\` with \`${JSON.stringify({ ...batch, altitudes_ft: [altitude], ...(time ? { valid_at: time } : {}) })}\``,
+  );
+  const timing = time
+    ? 'Treat departure time as a proxy only. No en-route times were supplied.'
+    : 'Use current guidance only. Flight timing is unknown.';
+  const step = `${calls.join('\n   - ')}
+   - ${timing} Report the model run, actual valid_at and sampled positions. These are point samples only. ${waypoints.length ? 'Track gaps between waypoints.' : 'Airport samples alone cannot establish conditions en route.'}
+   - Report true wind direction, speed in knots and temperature in °C. The model uses MSL below 18000 ft and pressure altitude at or above it. Disclose this distinction and any unresolved stations, missing brackets, timing differences and partial coverage.`;
+  return {
+    step,
+    gap: 'GFS point and time coverage limits, including unsampled legs and any unavailable winds or temperatures',
+  };
+}
+
 export const aviationPreflightBrief = prompt('aviation_preflight_brief', {
   description:
-    "Build a preflight weather briefing for a flight. Calls aviation_get_metar, aviation_get_taf, aviation_get_pireps, and aviation_get_advisories in sequence — chunked to each tool's station limit — and synthesizes a weather-risk summary with flight categories, active hazards, and the assessments that could not be made. Provide departure and destination ICAO IDs (e.g., KSEA, KJFK); optional alternates, planned departure time, cruise altitude, and route waypoints scope the relevant briefing steps.",
+    'Build a preflight weather briefing with airport observations and forecasts, pilot reports, advisories, AIRMETs, and GFS cruise winds and temperatures when in range. Summarize weather risk, flight categories, active hazards and assessment gaps. Provide departure and destination ICAO IDs (e.g., KSEA, KJFK). Optional alternates, planned departure time, cruise altitude and route waypoints scope the briefing.',
   args: z.object({
     departure_icao: z
       .string()
@@ -321,7 +370,9 @@ export const aviationPreflightBrief = prompt('aviation_preflight_brief', {
         break;
     }
 
+    const winds = cruiseGuidance(cruiseAltitudeFt, args.departure_time, waypoints, allIcaos);
     const gaps = [
+      winds.gap,
       ...(args.departure_time
         ? []
         : ['No departure time supplied — the forecast could not be aligned to a flight window']),
@@ -383,13 +434,15 @@ Follow this sequence:
    - Include valid times and affected altitudes
    - For each established route box, call aviation_get_airmets with that bbox. If no box could be established, report the AIRMET area-assessment gap. Read CONUS G-AIRMETs at the forecast slice relevant to the flight, checking valid time; the default is hour 0. Alaska AIRMETs carry validity intervals. Report unassessed times, areas outside CONUS/Alaska coverage, and unavailable products.
 
-5. **Weather-risk summary** — Synthesize the above into:
+5. **Cruise winds and temperatures** — ${winds.step}
+
+6. **Weather-risk summary** — Synthesize the above into:
    - **Weather risk** across the route, stated as risk rather than as a Go/No-Go recommendation — this briefing carries no pilot, aircraft, or operational-minima context, and that decision needs all three
    - **Primary concerns** listed in order of severity
    - **Alternate considerations** if relevant
    - **Gaps and uncertainty** — state plainly what could not be assessed:
 ${gaps}
-   - **Reminder:** This briefing is for informational purposes only. Flight in IMC or controlled airspace requires an official preflight briefing from an authorized source (e.g., 1800wxbrief.com).`,
+   - **Reminder:** This weather summary is for informational purposes only and does not replace a complete preflight briefing. For U.S. flights, consult Flight Service at 1800wxbrief.com.`,
         },
       },
     ];

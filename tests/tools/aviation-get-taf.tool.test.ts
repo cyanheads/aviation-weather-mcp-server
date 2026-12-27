@@ -58,6 +58,26 @@ it('keeps the draw order without pagination and continues a tied area draw', asy
   expect(JSON.stringify(clamped.content)).toContain('clamped to 400');
 });
 
+it('offers paging only above the unlimited TAF survey threshold', async () => {
+  mockFetchTaf.mockResolvedValue(Array.from({ length: 11 }, () => kseaTaf));
+  const result = await runToolContract(aviationGetTaf, { state: 'WA' });
+  expect(result.structuredContent).toMatchObject({
+    shown: 11,
+    notice: expect.stringMatching(/11 forecasts.*limit.*offset.*state.*bbox/),
+  });
+  expect(JSON.stringify(result.content)).toContain('11 forecasts');
+  for (const input of [
+    { state: 'WA', offset: 1 },
+    { state: 'WA', limit: 11 },
+    { station_ids: ['KSEA'] },
+  ]) {
+    const control = await runToolContract(aviationGetTaf, input);
+    expect(control.isError).not.toBe(true);
+    expect(JSON.stringify(control.structuredContent)).not.toContain('To page');
+    expect(JSON.stringify(control.content)).not.toContain('To page');
+  }
+});
+
 it('rejects an offset on a named TAF batch before fetching', async () => {
   const result = await runToolContract(aviationGetTaf, { station_ids: ['KSEA'], offset: 0 });
   expect(result.structuredContent).toMatchObject({
@@ -846,6 +866,26 @@ describe('aviationGetTaf wind shear', () => {
 // ---------------------------------------------------------------------------
 
 describe('aviationGetTaf partial-batch disclosure', () => {
+  it.each([true, false])(
+    'suggests current area forecasts only for named TAF gaps (partial=%s)',
+    async (partial) => {
+      mockFetchTaf.mockResolvedValue(partial ? [kseaTaf] : []);
+      const input = { station_ids: ['KSEA', 'K00U'] };
+      const current = await runToolContract(aviationGetTaf, input);
+      for (const surface of [current.content, current.structuredContent]) {
+        expect(JSON.stringify(surface)).toContain('aviation_get_area_forecast');
+        expect(JSON.stringify(surface)).toContain('K00U');
+      }
+      const historical = await runToolContract(aviationGetTaf, {
+        ...input,
+        as_of: '2026-12-04T00:30:00Z',
+      });
+      for (const surface of [historical.content, historical.structuredContent]) {
+        expect(JSON.stringify(surface)).not.toContain('aviation_get_area_forecast');
+        expect(JSON.stringify(surface)).toContain('K00U');
+      }
+    },
+  );
   /** Run the handler over a batch and return the enrichment it accumulated. */
   async function enrichmentFor(station_ids: string[], forecasts: NormalizedTaf[]) {
     mockFetchTaf.mockResolvedValue(forecasts);

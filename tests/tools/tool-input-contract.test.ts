@@ -20,13 +20,19 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { aviationFindStations } from '@/mcp-server/tools/definitions/aviation-find-stations.tool.js';
 import { aviationGetAdvisories } from '@/mcp-server/tools/definitions/aviation-get-advisories.tool.js';
 import { aviationGetAirmets } from '@/mcp-server/tools/definitions/aviation-get-airmets.tool.js';
+import { aviationGetAreaForecast } from '@/mcp-server/tools/definitions/aviation-get-area-forecast.tool.js';
 import { aviationGetMetar } from '@/mcp-server/tools/definitions/aviation-get-metar.tool.js';
 import { aviationGetPireps } from '@/mcp-server/tools/definitions/aviation-get-pireps.tool.js';
 import { aviationGetTaf } from '@/mcp-server/tools/definitions/aviation-get-taf.tool.js';
+import { aviationGetWindsAloft } from '@/mcp-server/tools/definitions/aviation-get-winds-aloft.tool.js';
+import { initAviationWeatherService } from '@/services/aviation-weather/aviation-weather-service.js';
 
 it.each([false, true])(
   'aligns advertised and enforced station ceilings with clamp=%s',
@@ -64,6 +70,58 @@ it.each([false, true])(
 
 const bbox = { minLat: 40, minLon: -90, maxLat: 45, maxLon: -85 };
 
+describe('read-only form arguments at the framework boundary', () => {
+  const named = { station_ids: ['KSEA'] };
+  it.each([
+    [aviationFindStations, { ...named, state: '' }, ['stationinfo']],
+    [aviationGetMetar, { ...named, state: '', as_of: '' }, ['metar']],
+    [aviationGetTaf, { ...named, state: '', as_of: '' }, ['taf']],
+    [aviationGetPireps, { bbox, station_id: '', as_of: '', min_intensity: '' }, ['pirep']],
+    [
+      aviationGetAdvisories,
+      { hazard: '', advisory_type: '', as_of: '' },
+      ['airsigmet', 'isigmet', 'cwa'],
+    ],
+    [aviationGetAirmets, { hazard: '', product: '', as_of: '' }, ['gairmet', 'airmet']],
+  ] as const)('treats blanks as omissions for %s', async (tool, input, endpoints) => {
+    const calls: URL[] = [];
+    vi.stubGlobal('fetch', async (url: string | URL) => {
+      calls.push(new URL(url));
+      return new Response(null, { status: 204 });
+    });
+    try {
+      initAviationWeatherService({} as AppConfig, {} as StorageService);
+      const result = await runToolContract(tool, input);
+      expect(calls.map((url) => url.pathname.split('/').at(-1))).toEqual(endpoints);
+      for (const url of calls) {
+        expect([...url.searchParams.values()]).not.toContain('');
+        expect(url.searchParams.has('date')).toBe(false);
+      }
+      expect(JSON.stringify([result.content, result.structuredContent])).not.toContain(
+        'invalid_arguments',
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([{ state: 'ZZZ' }, { as_of: 'yesterday' }])(
+    'keeps malformed values invalid with blanks (%j)',
+    async (bad) => {
+      const result = await runToolContract(aviationGetMetar, {
+        ...named,
+        state: '',
+        as_of: '',
+        ...bad,
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: { code: -32602, data: { reason: 'invalid_arguments' } },
+      });
+      expect(JSON.stringify(result.content)).toContain(Object.keys(bad)[0]);
+    },
+  );
+});
+
 it('advertises live access for registry searches', () => {
   expect(aviationFindStations.annotations).toMatchObject({ openWorldHint: true });
 });
@@ -94,6 +152,23 @@ it.each([
  */
 const tools = [
   {
+    name: 'aviation_get_area_forecast',
+    def: aviationGetAreaForecast,
+    keys: ['alaska_region', 'office', 'station_id'],
+    full: { alaska_region: 'aknorth', office: 'PAFG', station_id: 'PANC' },
+  },
+  {
+    name: 'aviation_get_winds_aloft',
+    def: aviationGetWindsAloft,
+    keys: ['altitudes_ft', 'points', 'station_ids', 'valid_at'],
+    full: {
+      station_ids: ['KSEA'],
+      points: [{ lat: 47.5, lon: -122.25 }],
+      altitudes_ft: [35000],
+      valid_at: '2026-12-27T18:00:00Z',
+    },
+  },
+  {
     name: 'aviation_find_stations',
     def: aviationFindStations,
     keys: ['bbox', 'limit', 'offset', 'state', 'station_ids'],
@@ -117,10 +192,12 @@ const tools = [
   {
     name: 'aviation_get_taf',
     def: aviationGetTaf,
-    keys: ['as_of', 'bbox', 'limit', 'offset', 'state', 'station_ids'],
+    keys: ['as_of', 'bbox', 'hours', 'limit', 'offset', 'state', 'station_ids', 'window_start'],
     full: {
       station_ids: ['KSEA'],
       bbox,
+      hours: 6,
+      window_start: '2026-11-09T18:00:00Z',
       state: 'WA',
       limit: 25,
       offset: 1,
