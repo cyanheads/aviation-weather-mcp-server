@@ -2,9 +2,9 @@
 
 **Server:** `@cyanheads/aviation-weather-mcp-server`
 **Version:** 0.8.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -113,7 +113,7 @@ export const aviationPreflightBrief = prompt('aviation_preflight_brief', {
     { role: 'user', content: { type: 'text', text:
       `Provide a preflight weather briefing for ${args.departure_icao} → ${args.destination_icao}` +
       (args.alternates ? ` (alternates: ${args.alternates})` : '') + '.\n' +
-      'Call aviation_get_metar, aviation_get_taf, and aviation_get_advisories in sequence, then synthesize a go/no-go picture.'
+      'Use current observations, forecasts, pilot reports, advisories and available cruise winds to summarize weather risks and gaps.'
     }},
   ],
 });
@@ -168,9 +168,11 @@ await createApp({
 
 ### Session posture and shutdown
 
-Advisory normalization preserves source-native hazards and domestic numeric movement. `TS`/`CONVECTIVE` are upstream query aliases. Cancellation removal and altitude selection precede bbox counts; unknown CWA altitude bounds are retained with `altitude_unknown`, never called proven matches. `altitude_ft` rounds to an integer flight level; only SIGMET products use documented upstream `level`, while CWA uses inclusive local overlap. The preflight prompt forwards explicit cruise altitude, including zero, alongside its route bbox. International stationarity requires explicit unquoted `STNR` or decoded positive motion; sentinel/zero alone is unknown. See `docs/design.md` for the full count and output contracts.
+Advisory normalization preserves source-native hazards. `TS` and `CONVECTIVE` are upstream query aliases. Apply the inclusive ±3,000 ft band locally after cancellations and before bbox counts. Keep unknown CWA bounds and count retained null bounds in `altitude_unknown`. An open top cannot exclude a higher flight. Suppress domestic 180° at zero knots when the bulletin gives no movement. International stationarity requires explicit unquoted `STNR` or decoded positive motion. The preflight prompt forwards explicit altitude, including zero, to the route advisory search.
 
-Historical METAR, TAF, PIREP, SIGMET/CWA and AIRMET anchors use `as_of` and a rolling 30-day check. TAF selects by issuance and retains the actual validity window. SIGMET, CWA and Alaska AIRMET queries select products in force at the anchor. CONUS G-AIRMETs select a forecast package and a separate forecast hour. METAR and TAF weather state selectors use AWC's `ids=@ST`. State registry membership remains a separate lookup. Apply result paging after filters and ordering, and preserve raw-draw cap disclosures. Use the shared station batch policy to keep deferred IDs separate from missing ones. See decisions 30, 34, 36, 41 and 42 in `docs/design.md`.
+Historical METAR, TAF, PIREP, SIGMET/CWA and AIRMET anchors use `as_of` and a rolling 30-day check. TAF history walks issuances separately from the bulletin valid at the window start. Keep the actual validity intervals. SIGMET, CWA and Alaska AIRMET queries select products in force at the anchor. CONUS G-AIRMETs select a forecast package and a separate forecast hour. METAR and TAF weather state selectors use AWC's `ids=@ST`. State registry membership remains a separate lookup. Apply result paging after filters and ordering, and preserve raw-draw cap disclosures. Use the shared station batch policy to keep deferred IDs separate from missing ones. See decisions 30, 34, 36, 41 and 42 in `docs/design.md`.
+
+Station positions for current area forecasts and GFS winds come from a single batch without airport enrichment. Use the NWS warning area (`cwa`) for discussion issuers. GFS samples the nearest quarter-degree grid node. Verify the run, forecast step, grid and above-ground brackets before interpreting a value. See `docs/design.md` for the forecast contracts.
 
 Two more `createApp()` options shape how the server runs rather than how it presents itself:
 
@@ -263,15 +265,19 @@ src/
   services/
     aviation-weather/
       aviation-weather-service.ts       # AWC Data API client (fetch, retry, normalize)
+      area-forecast.ts                  # NWS office lookup and AWC text products
+      gfs-winds.ts                      # Paced NOMADS reads and sampled profiles
       types.ts                          # Raw API response shapes + normalized output types
   mcp-server/
     tools/definitions/
       aviation-find-stations.tool.ts    # aviation_find_stations
       aviation-get-advisories.tool.ts   # aviation_get_advisories
       aviation-get-airmets.tool.ts      # aviation_get_airmets
+      aviation-get-area-forecast.tool.ts # aviation_get_area_forecast
       aviation-get-metar.tool.ts        # aviation_get_metar
       aviation-get-pireps.tool.ts       # aviation_get_pireps
       aviation-get-taf.tool.ts          # aviation_get_taf
+      aviation-get-winds-aloft.tool.ts  # aviation_get_winds_aloft
     prompts/definitions/
       aviation-preflight-brief.prompt.ts # aviation_preflight_brief
 ```
@@ -302,7 +308,7 @@ Development skills are modular instructions. Read them directly when a task matc
 
 A published skill in root `skills/` reaches plugin installs and the `.mcpb` bundle as-is, ships in the npm package and the Docker image, and reaches MCP clients when the server opts in with `createApp({ skills: 'skills' })`. `lint:packaging` validates the tree.
 
-**Agent skill directory:** Copy skills into the directory your agent discovers (Claude Code: `.claude/skills/`, others: equivalent). Skills then load as context without referencing `framework-skills/` paths. After framework updates, run the `maintenance` skill — Phase B re-syncs the agent directory.
+**Agent skill directory:** Copy `framework-skills/` into the directory your agent discovers (Claude Code: `.claude/skills/`, others: equivalent). Skills then load as context without referencing `framework-skills/` paths. After framework updates, run the `maintenance` skill — Phase B re-syncs the agent directory.
 
 Available skills:
 
@@ -362,7 +368,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Checks `package.json` author, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, and the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -437,7 +443,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()` and use JSON-Schema-serializable types. A transform in `input` lists as its input type. A transform in `output` is unsupported.
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

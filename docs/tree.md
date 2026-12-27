@@ -1,6 +1,6 @@
 # aviation-weather-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 01:44:13
+Generated on: 2026-12-27 18:15:17
 
 ```text
 aviation-weather-mcp-server/
@@ -126,7 +126,7 @@ aviation-weather-mcp-server/
 │   └── tool-defs-analysis/
 │       └── SKILL.md
 ├── patches/
-│   └── @cyanheads%2Fmcp-ts-core@0.13.27.patch
+│   └── @cyanheads%2Fmcp-ts-core@0.13.29.patch
 ├── scripts/
 │   ├── build-changelog.ts
 │   ├── build.ts
@@ -142,7 +142,6 @@ aviation-weather-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -163,9 +162,11 @@ aviation-weather-mcp-server/
 │   │       │   ├── aviation-find-stations.tool.ts
 │   │       │   ├── aviation-get-advisories.tool.ts
 │   │       │   ├── aviation-get-airmets.tool.ts
+│   │       │   ├── aviation-get-area-forecast.tool.ts
 │   │       │   ├── aviation-get-metar.tool.ts
 │   │       │   ├── aviation-get-pireps.tool.ts
-│   │       │   └── aviation-get-taf.tool.ts
+│   │       │   ├── aviation-get-taf.tool.ts
+│   │       │   └── aviation-get-winds-aloft.tool.ts
 │   │       ├── format-degrees.ts
 │   │       ├── format-sky-condition.ts
 │   │       ├── result-page.ts
@@ -174,13 +175,22 @@ aviation-weather-mcp-server/
 │   │   └── aviation-weather/
 │   │       ├── advisory-products.ts
 │   │       ├── airmet-products.ts
+│   │       ├── area-forecast.ts
 │   │       ├── aviation-weather-service.ts
 │   │       ├── awc-limits.ts
 │   │       ├── bbox.ts
+│   │       ├── gfs-grib.ts
+│   │       ├── gfs-grid.ts
+│   │       ├── gfs-profile.ts
+│   │       ├── gfs-winds.ts
 │   │       ├── history-anchor.ts
-│   │       ├── station-magnetic-declination.ts
+│   │       ├── metar-remarks.ts
+│   │       ├── pirep-clouds.ts
+│   │       ├── pirep-intensity.ts
+│   │       ├── station-airports.ts
 │   │       ├── station-snapshot.ts
 │   │       ├── supported-states.ts
+│   │       ├── taf-history.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -189,6 +199,7 @@ aviation-weather-mcp-server/
 │   │   └── server-config.test.ts
 │   ├── fixtures/
 │   │   ├── airports.json
+│   │   ├── gfs.ts
 │   │   └── stations.cache.json.gz
 │   ├── prompts/
 │   │   └── aviation-preflight-brief.prompt.test.ts
@@ -200,6 +211,8 @@ aviation-weather-mcp-server/
 │   │       ├── advisory-products.test.ts
 │   │       ├── aviation-weather-service.test.ts
 │   │       ├── bbox.test.ts
+│   │       ├── gfs.test.ts
+│   │       ├── optional-reads.test.ts
 │   │       ├── station-additions.test.ts
 │   │       └── supported-states.test.ts
 │   └── tools/
@@ -207,14 +220,17 @@ aviation-weather-mcp-server/
 │       ├── aviation-find-stations.tool.test.ts
 │       ├── aviation-get-advisories.tool.test.ts
 │       ├── aviation-get-airmets.tool.test.ts
+│       ├── aviation-get-area-forecast.tool.test.ts
 │       ├── aviation-get-metar.tool.test.ts
 │       ├── aviation-get-pireps.tool.test.ts
 │       ├── aviation-get-taf.tool.test.ts
+│       ├── aviation-get-winds-aloft.tool.test.ts
 │       ├── format-degrees.test.ts
 │       ├── format-sky-condition.test.ts
 │       ├── station-case.test.ts
 │       ├── station-completeness.test.ts
 │       ├── station-expansion.test.ts
+│       ├── taf-history.test.ts
 │       └── tool-input-contract.test.ts
 ├── .dockerignore
 ├── .env.example

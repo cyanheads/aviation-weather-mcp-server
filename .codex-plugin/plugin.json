@@ -1,7 +1,7 @@
 {
   "name": "aviation-weather-mcp-server",
   "version": "0.8.1",
-  "description": "METARs, TAFs, PIREPs, domestic/international SIGMETs, CWAs, CONUS G-AIRMETs and Alaska AIRMETs from NWS AWC. STDIO or Streamable HTTP.",
+  "description": "Get NWS METARs, TAFs, PIREPs, SIGMETs, CWAs, AIRMETs, regional forecasts and GFS winds aloft via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,8 +14,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "aviation-weather-mcp-server",
-    "shortDescription": "NWS AWC METARs, TAFs, PIREPs, SIGMETs, CWAs, CONUS G-AIRMETs and Alaska AIRMETs.",
-    "longDescription": "Fetch METARs, TAFs, PIREPs, domestic/international SIGMETs and Center Weather Advisories from the NWS Aviation Weather Center, plus station discovery. A separate tool retrieves CONUS G-AIRMET forecast slices and Alaska AIRMETs. Advisory coverage names failed sources and preserves sparse bulletin fields and multipart geometry. STDIO or Streamable HTTP.",
+    "shortDescription": "NWS METARs, TAFs, PIREPs, SIGMETs, CWAs, AIRMETs, area forecasts and GFS winds aloft.",
+    "longDescription": "Fetch METARs, TAFs, PIREPs, domestic/international SIGMETs and Center Weather Advisories from the NWS Aviation Weather Center, plus station discovery. A separate tool retrieves CONUS G-AIRMET forecast slices and Alaska AIRMETs. Advisory coverage names failed sources and preserves sparse bulletin fields and multipart geometry. Read current regional discussions and Alaska area forecasts, inspect runways, trace TAF amendments, and sample NOAA GFS winds and temperatures aloft. STDIO or Streamable HTTP.",
     "developerName": "cyanheads",
     "category": "weather",
     "capabilities": ["Read"],

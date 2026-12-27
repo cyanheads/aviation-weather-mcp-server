@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: aviation-weather-mcp-server
-abstract: "METARs, TAFs, PIREPs, domestic/international SIGMETs, CWAs, CONUS G-AIRMETs and Alaska AIRMETs from NWS AWC. STDIO or Streamable HTTP."
+abstract: "Get NWS METARs, TAFs, PIREPs, SIGMETs, CWAs, AIRMETs, regional forecasts and GFS winds aloft via MCP. STDIO or Streamable HTTP."
 type: software
 authors:
   - family-names: Hand
