@@ -87,7 +87,22 @@ describe('station case at the framework boundary', () => {
       expect(JSON.stringify(result.content)).toContain(reason);
     });
 
-    it.each(['SEA', '0S9', 'kßa', 'ＫSEA', ' KSEA', 'KSEA\n'])(
+    it.each([' KSEA', 'KSEA\n'])(`${tool.name} sends %j to AWC without padding`, async (id) => {
+      vi.mocked(fetchWithTimeout).mockImplementation(
+        async () => new Response(null, { status: 204 }),
+      );
+      const result = await runToolContract(
+        tool,
+        tool === aviationGetPireps ? { station_id: id } : { station_ids: [id] },
+      );
+      expect(
+        new URL(String(vi.mocked(fetchWithTimeout).mock.calls.at(-1)?.[0])).searchParams.get(key),
+      ).toBe('KSEA');
+      expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
+      expect(JSON.stringify(result.content)).toContain(reason);
+    });
+
+    it.each(['SEA', '0S9', 'kßa', 'ＫSEA', ' K SEA', 'KSE\nA'])(
       `${tool.name} gives actionable wire recovery for %j`,
       async (id) => {
         const result = await runToolContract(
